@@ -83,12 +83,12 @@ rest of your application instead of creating a private one.
 Every number carries its scene, contact setting and hardware; a number without
 them is not comparable to anything.
 
-| scene | contact | hardware | env-steps/s |
-|---|---|---|---:|
-| K1 humanoid, 50 Hz control, 2×256 policy on device (`examples/humanoid_collect_bench`) | ground + 174 self-collision pairs | RTX 3090 (CUDA) | 23.4 k |
-| same | ground only | RTX 3090 (CUDA) | 57.3 k |
-| same | ground + 174 self-collision pairs | Apple M-series (wgpu/Metal) | 5.9 k |
-| ant, physics only, no policy | **none** | Apple M4 Max (wgpu/Metal) | 7.8 M |
+| scene | contact | hardware | env-steps/s | physics steps/s |
+|---|---|---|---:|---:|
+| K1 humanoid, 50 Hz control (10 physics steps per env-step), 2×256 policy on device (`examples/humanoid_collect_bench`) | ground + 174 self-collision pairs | RTX 3090 (CUDA), shared | 22.4 k | 224 k |
+| same | ground only | RTX 3090 (CUDA), shared | 55.8 k | 558 k |
+| same | ground + 174 self-collision pairs | Apple M-series (wgpu/Metal) | 3.5 k | 35 k |
+| ant, physics only, no policy (1 physics step per env-step) | **none** | Apple M4 Max (wgpu/Metal) | 7.8 M | 7.8 M |
 
 The humanoid protocol, the comparison with Isaac Lab and MuJoCo Playground, and
 why it is slower are in [`docs/gpu-humanoid-bench.md`](../../docs/gpu-humanoid-bench.md).

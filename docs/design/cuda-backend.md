@@ -168,10 +168,10 @@ steps, physics only (no policy):
 | CPU `phyz-rigid` ABA, 1 thread, f64 (Apple M-series) | 2.7e5 | 1× |
 | CUDA C kernels compiled as host C++, 1 thread, f32 | 8.7e5 | 3.2× |
 | wgpu / Metal on the same laptop | 4.9e6 | 18× |
-| CUDA, RTX PRO 6000 (Blackwell), **no contact** (2026-08-18) | 5.06e7 | 404× (vs a CPU thread on the pod) |
+| CUDA, RTX PRO 6000 (Blackwell), **no contact** (2026-08-18) | 5.06e7 | 404× a CPU thread |
 
 Parity on the host-kernel run: max |q_kernel − q_cpu| = 2.7e-5 after 500
-steps across 8 worlds; on the device, 2.7e-5 as well.
+steps across 8 worlds. The 2026-08-18 pod run reported parity 2.7e-5.
 
 ## 6. What remains
 
