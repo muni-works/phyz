@@ -109,7 +109,7 @@ Isaac pays for rough terrain and ray casts we don't. Our policy is smaller.
 
 ## Results
 
-Run 2026-12-16 at `0c144fe`, `examples/humanoid_collect_bench` (scene as
+Run 2026-12-16, `examples/humanoid_collect_bench` at `0c144fe` on mew and `c692043` on Metal (same code bar the return printout) (scene as
 above; 1 warm-up rollout, then 3 timed rollouts on CUDA, 2 on Metal). Unit:
 env-steps/s = control steps × envs / wall time.
 
