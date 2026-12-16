@@ -81,9 +81,23 @@ pub struct GpuBatchSimulator {
     // Optional PD position-servo pipeline
     pd_pipeline: Option<crate::pd_pipeline::PdPipeline>,
 
+    // Optional locomotion task pass ([`Self::enable_loco`])
+    loco: Option<crate::loco_pipeline::LocoPipeline>,
+
     // Buffers (kept alive)
     _sim_params_buffer: wgpu::Buffer,
     bodies_buffer: wgpu::Buffer,
+
+    /// Body-body shape pairs ([`Self::enable_body_contact`]).
+    body_pairs: Vec<crate::layout::ShapePair>,
+    /// Last per-body contact configuration, replayed by `enable_body_contact`.
+    #[allow(clippy::type_complexity)]
+    last_contact: Option<(
+        crate::contact_pipeline::GroundContactParams,
+        Vec<crate::contact_pipeline::BodyContactGains>,
+        Vec<crate::contact_pipeline::BodyPlane>,
+        Option<phyz_model::Heightfield>,
+    )>,
 }
 
 impl GpuBatchSimulator {
@@ -308,7 +322,10 @@ impl GpuBatchSimulator {
             aba_bind_group,
             integrate_bind_group,
             contact_pipeline: None,
+            body_pairs: Vec::new(),
+            last_contact: None,
             pd_pipeline: None,
+            loco: None,
             _sim_params_buffer: sim_params_buffer,
             bodies_buffer,
         })
@@ -409,12 +426,7 @@ impl GpuBatchSimulator {
         planes: &[crate::contact_pipeline::BodyPlane],
         heightfield: Option<&phyz_model::Heightfield>,
     ) -> Result<usize, String> {
-        let pipeline = ContactPipeline::with_body_gains(
-            &self.device,
-            &self.queue,
-            &self.model,
-            &self.state,
-            &self.bodies_buffer,
+        self.build_contact(
             crate::contact_pipeline::GroundContactParams {
                 ground_height,
                 stiffness: 0.0,
@@ -422,13 +434,10 @@ impl GpuBatchSimulator {
                 friction,
                 ..Default::default()
             },
-            Some(gains),
+            gains,
             planes,
             heightfield,
-        )?;
-        let collidable = pipeline.collidable_bodies();
-        self.contact_pipeline = Some(pipeline);
-        Ok(collidable)
+        )
     }
 
     /// Enable contact as a **velocity-level convex impulse solve** — the same
@@ -458,12 +467,7 @@ impl GpuBatchSimulator {
         heightfield: Option<&phyz_model::Heightfield>,
     ) -> Result<usize, String> {
         let dt = self.model.dt;
-        let pipeline = ContactPipeline::with_body_gains(
-            &self.device,
-            &self.queue,
-            &self.model,
-            &self.state,
-            &self.bodies_buffer,
+        self.build_contact(
             crate::contact_pipeline::GroundContactParams {
                 ground_height,
                 friction,
@@ -475,13 +479,69 @@ impl GpuBatchSimulator {
                 ),
                 ..Default::default()
             },
+            gains,
+            planes,
+            heightfield,
+        )
+    }
+
+    fn build_contact(
+        &mut self,
+        contact: crate::contact_pipeline::GroundContactParams,
+        gains: &[crate::contact_pipeline::BodyContactGains],
+        planes: &[crate::contact_pipeline::BodyPlane],
+        heightfield: Option<&phyz_model::Heightfield>,
+    ) -> Result<usize, String> {
+        let pipeline = ContactPipeline::with_pairs(
+            &self.device,
+            &self.queue,
+            &self.model,
+            &self.state,
+            &self.bodies_buffer,
+            contact,
             Some(gains),
             planes,
+            &self.body_pairs,
             heightfield,
         )?;
         let collidable = pipeline.collidable_bodies();
         self.contact_pipeline = Some(pipeline);
+        self.last_contact = Some((
+            contact,
+            gains.to_vec(),
+            planes.to_vec(),
+            heightfield.cloned(),
+        ));
         Ok(collidable)
+    }
+
+    /// Turn on body-body contact over `pairs` (normally
+    /// [`crate::layout::body_contact_pairs`] for full self-collision). Same
+    /// contract as the CUDA simulator's `enable_body_contact`: rides on the
+    /// per-body contact surface enabled by `enable_contact_terrain` /
+    /// `enable_contact_impulse` (rebuilt here if already enabled), and an
+    /// empty slice turns it off. Not available on the legacy global-gain
+    /// `enable_ground_contact`.
+    pub fn enable_body_contact(
+        &mut self,
+        pairs: &[crate::layout::ShapePair],
+    ) -> Result<(), String> {
+        self.body_pairs = pairs.to_vec();
+        if let Some((contact, gains, planes, hf)) = self.last_contact.clone() {
+            self.build_contact(contact, &gains, &planes, hf.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Per-pair body-body contact readback, `[world][pair]`.
+    pub fn readback_pair_contacts(&self) -> Result<Vec<Vec<crate::layout::PairContact>>, String> {
+        let data = pollster::block_on(self.state.download_contact_states())?;
+        Ok(crate::layout::unpack_pair_contacts(
+            &data,
+            self.state.nworld,
+            self.state.nbodies,
+            self.body_pairs.len(),
+        ))
     }
 
     /// Replace the contact terrain in place — a buffer write, no pipeline
@@ -555,10 +615,15 @@ impl GpuBatchSimulator {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("batch_step_encoder"),
             });
+        self.encode_step(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+    }
 
+    /// Encode one physics step (PD, contact sweeps, ABA, integrate).
+    fn encode_step(&self, encoder: &mut wgpu::CommandEncoder) {
         // Pass -1: PD servos (writes ctrl from position targets)
         if let Some(pd) = &self.pd_pipeline {
-            pd.encode(&mut encoder);
+            pd.encode(encoder);
         }
 
         // ── Contact ──
@@ -582,7 +647,7 @@ impl GpuBatchSimulator {
         };
 
         if sweeps > 0 {
-            self.encode_aba(&mut encoder);
+            self.encode_aba(encoder);
             // No per-sweep uniform: every sweep runs the same shader with the
             // same parameters, and it could not be otherwise here. All sweeps
             // are encoded into ONE command buffer, and `queue.write_buffer`
@@ -593,12 +658,12 @@ impl GpuBatchSimulator {
             // all the state a sweep depends on.
             for _ in 0..sweeps {
                 if let Some(contact) = &self.contact_pipeline {
-                    contact.encode(&mut encoder);
+                    contact.encode(encoder);
                 }
-                self.encode_aba(&mut encoder);
+                self.encode_aba(encoder);
             }
         } else if let Some(contact) = &self.contact_pipeline {
-            contact.encode(&mut encoder);
+            contact.encode(encoder);
         }
 
         // Pass 1: ABA (compute accelerations, reads external forces)
@@ -625,8 +690,127 @@ impl GpuBatchSimulator {
             let workgroups = threads.div_ceil(64);
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
+    }
 
+    /// Put the locomotion task pass on device: observations, the policy MLP,
+    /// action sampling, reward, termination and reset all run in one launch
+    /// per control period (see [`crate::loco`]). Needs PD control over
+    /// exactly the task's actuated DOFs.
+    pub fn enable_loco(
+        &mut self,
+        spec: crate::loco::LocoSpec,
+        weights: &[f32],
+        seed: u64,
+    ) -> Result<(), String> {
+        spec.validate(&self.model)?;
+        let pd = self
+            .pd_pipeline
+            .as_ref()
+            .ok_or("enable_pd_control before enable_loco")?;
+        if pd.n_dofs() != spec.n_act() {
+            return Err(format!(
+                "PD servos {} DOFs, task actuates {}",
+                pd.n_dofs(),
+                spec.n_act()
+            ));
+        }
+        self.loco = Some(crate::loco_pipeline::LocoPipeline::new(
+            &self.device,
+            &self.state,
+            pd.targets_buffer(),
+            self.state.nbodies,
+            self.body_pairs.len(),
+            spec,
+            weights,
+            seed,
+        )?);
+        Ok(())
+    }
+
+    /// Replace the policy weights.
+    pub fn set_loco_weights(&mut self, weights: &[f32]) -> Result<(), String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        let task = l.spec.pack(weights)?;
+        self.queue
+            .write_buffer(&l.task, 0, bytemuck::cast_slice(&task));
+        Ok(())
+    }
+
+    /// One control period in one submission: the task pass, then
+    /// `decimation` physics steps.
+    pub fn loco_period(&mut self, decimation: usize) -> Result<(), String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loco_period"),
+            });
+        l.encode(&mut encoder, 0);
+        for _ in 0..decimation {
+            self.encode_step(&mut encoder);
+        }
         self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Close the rollout: score the last step and rewind the slot counter.
+    pub fn loco_close(&mut self) -> Result<(), String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loco_close"),
+            });
+        l.encode(&mut encoder, 1);
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Download the rollout buffer (`horizon × nworld × row` f32).
+    pub fn readback_rollout(&self) -> Result<Vec<f32>, String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        self.download(&l.rollout)
+    }
+
+    /// Download the per-world task state.
+    pub fn readback_loco_state(&self) -> Result<Vec<f32>, String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        self.download(&l.wstate)
+    }
+
+    /// Download the PD targets.
+    pub fn readback_targets(&self) -> Result<Vec<f32>, String> {
+        let pd = self.pd_pipeline.as_ref().ok_or("PD not enabled")?;
+        self.download(pd.targets_buffer())
+    }
+
+    fn download(&self, buf: &wgpu::Buffer) -> Result<Vec<f32>, String> {
+        let size = buf.size();
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback_staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, size);
+        self.queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).ok();
+        });
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|e| format!("{e:?}"))?;
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("map failed: {e:?}"))?;
+        let out = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        staging.unmap();
+        Ok(out)
     }
 
     /// Download states from GPU to CPU.

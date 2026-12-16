@@ -51,6 +51,8 @@ approx = "0.5"
 phyz = { workspace = true }
 phyz-contact = { workspace = true }
 phyz-mjcf = { workspace = true }
+# K1 as ipse builds it (URDF + fitted boxes) for the humanoid benchmark.
+phyz-urdf = { workspace = true }
 # The PPO-update parity test's referee: the *actual* f64 CPU optimizer the
 # device pass replaces, not a re-derivation of it.
 tang-tensor = { workspace = true }

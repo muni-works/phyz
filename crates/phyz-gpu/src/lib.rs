@@ -20,6 +20,8 @@ pub mod gpu_state;
 pub mod interop;
 pub mod latency_pd;
 pub mod layout;
+pub mod loco;
+pub mod loco_pipeline;
 pub mod pd_pipeline;
 pub mod policy_pipeline;
 pub mod shaders;
@@ -34,6 +36,7 @@ pub use gpu_batch_simulator::{DEFAULT_CONTACT_SWEEPS, GpuBatchSimulator, default
 pub use gpu_simulator::GpuSimulator;
 pub use gpu_state::GpuState;
 pub use latency_pd::{LatencyPdSpec, WorldLatency};
+pub use layout::{PairContact, ShapePair, body_contact_pairs};
 pub use pd_pipeline::{PdDof, PdPipeline};
 pub use policy_pipeline::{ObsOp, PolicySpec};
 

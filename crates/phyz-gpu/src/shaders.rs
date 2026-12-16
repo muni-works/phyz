@@ -91,7 +91,8 @@ struct ContactParams {
     solimp_width: f32,
     solimp_mid: f32,
     solimp_power: f32,
-    _pad0: f32,
+    // Body-body shape pairs (0 = off), PAIR_STRIDE records after the planes.
+    npairs: u32,
 }
 
 @group(0) @binding(0) var<uniform> cparams: ContactParams;
@@ -716,6 +717,277 @@ fn contact_pt(g: u32, gt: u32, c: u32, n_body: vec3<f32>) -> vec3<f32> {
     return support_point(g, n_body);
 }
 
+
+
+// ── Body-body contact: shape pairs ──
+//
+// SAT over support functions on a fixed candidate-axis set, up to
+// MAX_PAIR_PTS points per pair. Line for line with the pair helpers in
+// cuda/phyz_kernels.cu; read the comments there.
+const PAIR_STRIDE: u32 = 8u;
+const MAX_PAIR_PTS: u32 = 4u;
+const PAIR_STATE_STRIDE: u32 = 21u;
+const PAIR_RB_OFF: u32 = 12u;
+
+struct WShape {
+    t: u32,
+    c: vec3<f32>,
+    ax0: vec3<f32>,
+    ax1: vec3<f32>,
+    ax2: vec3<f32>,
+    h: vec3<f32>,
+}
+
+fn ws_ax(s: WShape, k: u32) -> vec3<f32> {
+    if (k == 0u) { return s.ax0; }
+    if (k == 1u) { return s.ax1; }
+    return s.ax2;
+}
+
+fn world_shape(g: u32, brot: array<f32, 9>, bpos: vec3<f32>) -> WShape {
+    let gb = g * GEOM_STRIDE;
+    var s: WShape;
+    s.t = u32(geometry[gb]);
+    var o_r: array<f32, 9>;
+    for (var k = 0u; k < 9u; k++) { o_r[k] = geometry[gb + 13u + k]; }
+    let o_p = vec3<f32>(geometry[gb + 10u], geometry[gb + 11u], geometry[gb + 12u]);
+    s.ax0 = rot_mul(brot, rot_t_mul(o_r, vec3<f32>(1.0, 0.0, 0.0)));
+    s.ax1 = rot_mul(brot, rot_t_mul(o_r, vec3<f32>(0.0, 1.0, 0.0)));
+    s.ax2 = rot_mul(brot, rot_t_mul(o_r, vec3<f32>(0.0, 0.0, 1.0)));
+    var local_c = vec3<f32>(0.0, 0.0, 0.0);
+    s.h = vec3<f32>(geometry[gb + 1u], 0.0, 0.0);
+    if (s.t == 2u) {
+        s.h = vec3<f32>(geometry[gb + 1u], geometry[gb + 2u], geometry[gb + 3u]);
+    } else if (s.t == 3u || s.t == 4u) {
+        s.h.y = 0.5 * geometry[gb + 2u];
+    } else if (s.t == 5u) {
+        let mn = vec3<f32>(geometry[gb + 1u], geometry[gb + 2u], geometry[gb + 3u]);
+        let mx = vec3<f32>(geometry[gb + 4u], geometry[gb + 5u], geometry[gb + 6u]);
+        local_c = (mn + mx) * 0.5;
+        s.h = (mx - mn) * 0.5;
+        s.t = 2u;
+    }
+    s.c = bpos + rot_mul(brot, o_p + rot_t_mul(o_r, local_c));
+    return s;
+}
+
+fn shape_support(s: WShape, d: vec3<f32>) -> vec3<f32> {
+    var p = s.c;
+    if (s.t == 2u) {
+        p = p + s.ax0 * (s.h.x * sign(dot(d, s.ax0)))
+              + s.ax1 * (s.h.y * sign(dot(d, s.ax1)))
+              + s.ax2 * (s.h.z * sign(dot(d, s.ax2)));
+        return p;
+    }
+    let dl = length(d);
+    var dn = d;
+    if (dl > 0.0) { dn = d / dl; }
+    if (s.t == 1u) { return p + dn * s.h.x; }
+    let da = dot(d, s.ax2);
+    p = p + s.ax2 * (s.h.y * sign(da));
+    if (s.t == 3u) { return p + dn * s.h.x; }
+    let rad = d - s.ax2 * da;
+    let rl = length(rad);
+    if (rl > 1e-9) { p = p + rad * (s.h.x / rl); }
+    return p;
+}
+
+// shape_support with ties resolved toward `toward`; see phyz_kernels.cu.
+fn shape_support_near(s: WShape, d: vec3<f32>, toward: vec3<f32>) -> vec3<f32> {
+    let tie = 1e-4 * length(d);
+    let rel = toward - s.c;
+    if (s.t == 2u) {
+        var p = s.c;
+        for (var k = 0u; k < 3u; k++) {
+            let ax = ws_ax(s, k);
+            let dk = dot(d, ax);
+            var x = s.h[k] * sign(dk);
+            if (abs(dk) <= tie) { x = clamp(dot(rel, ax), -s.h[k], s.h[k]); }
+            p = p + ax * x;
+        }
+        return p;
+    }
+    if (s.t == 1u) { return shape_support(s, d); }
+    let da = dot(d, s.ax2);
+    if (abs(da) > tie) { return shape_support(s, d); }
+    var t = s;
+    t.c = s.c + s.ax2 * clamp(dot(rel, s.ax2), -s.h.y, s.h.y);
+    t.h.y = 0.0;
+    return shape_support(t, d);
+}
+
+fn box_clamp(s: WShape, p: vec3<f32>) -> vec3<f32> {
+    let d = p - s.c;
+    return s.c + s.ax0 * clamp(dot(d, s.ax0), -s.h.x, s.h.x)
+               + s.ax1 * clamp(dot(d, s.ax1), -s.h.y, s.h.y)
+               + s.ax2 * clamp(dot(d, s.ax2), -s.h.z, s.h.z);
+}
+
+fn shape_core0(s: WShape) -> vec3<f32> {
+    if (s.t == 3u || s.t == 4u) { return s.c - s.ax2 * s.h.y; }
+    return s.c;
+}
+fn shape_core1(s: WShape) -> vec3<f32> {
+    if (s.t == 3u || s.t == 4u) { return s.c + s.ax2 * s.h.y; }
+    return s.c;
+}
+
+// Closest points between two segments (Ericson 5.1.9): returns (c1, c2).
+fn seg_seg(p1: vec3<f32>, q1: vec3<f32>, p2: vec3<f32>, q2: vec3<f32>) -> array<vec3<f32>, 2> {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = dot(d1, d1);
+    let e = dot(d2, d2);
+    let f = dot(d2, r);
+    var s = 0.0;
+    var t = 0.0;
+    if (a <= 1e-12 && e <= 1e-12) { return array<vec3<f32>, 2>(p1, p2); }
+    if (a <= 1e-12) {
+        t = clamp(f / e, 0.0, 1.0);
+    } else {
+        let c = dot(d1, r);
+        if (e <= 1e-12) {
+            s = clamp(-c / a, 0.0, 1.0);
+        } else {
+            let b = dot(d1, d2);
+            let den = a * e - b * b;
+            s = select(0.0, clamp((b * f - c * e) / den, 0.0, 1.0), den > 1e-12);
+            t = (b * s + f) / e;
+            if (t < 0.0) { t = 0.0; s = clamp(-c / a, 0.0, 1.0); }
+            else if (t > 1.0) { t = 1.0; s = clamp((b - c) / a, 0.0, 1.0); }
+        }
+    }
+    return array<vec3<f32>, 2>(p1 + d1 * s, p2 + d2 * t);
+}
+
+fn sat_overlap(a: WShape, b: WShape, n: vec3<f32>) -> f32 {
+    return dot(shape_support(a, n), n) - dot(shape_support(b, -n), n);
+}
+
+struct PairHit {
+    np: u32,
+    n: vec3<f32>,
+    pts: array<vec3<f32>, 4>,
+    dep: array<f32, 4>,
+}
+
+fn pair_narrow(a: WShape, b: WShape, margin: f32) -> PairHit {
+    var hit: PairHit;
+    hit.np = 0u;
+    let ab = b.c - a.c;
+    var best = 3.0e38;
+    var bn = vec3<f32>(0.0, 0.0, 1.0);
+    var face_of = 0u;
+    var face_k = 0u;
+
+    var axes: array<vec3<f32>, 21>;
+    var tag: array<u32, 21>;
+    var na = 0u;
+    var ca: vec3<f32>;
+    var cb: vec3<f32>;
+    {
+        let cc = seg_seg(shape_core0(a), shape_core1(a), shape_core0(b), shape_core1(b));
+        ca = cc[0];
+        cb = cc[1];
+        for (var it = 0u; it < 2u; it++) {
+            if (a.t == 2u) { ca = box_clamp(a, cb); }
+            if (b.t == 2u) { cb = box_clamp(b, ca); }
+        }
+        axes[na] = cb - ca; tag[na] = 0u; na++;
+        axes[na] = ab; tag[na] = 0u; na++;
+        let dd = cb - ca;
+        if (a.t == 4u) {
+            axes[na] = a.ax2; tag[na] = 0u; na++;
+            axes[na] = dd - a.ax2 * dot(dd, a.ax2); tag[na] = 0u; na++;
+        }
+        if (b.t == 4u) {
+            axes[na] = b.ax2; tag[na] = 0u; na++;
+            axes[na] = dd - b.ax2 * dot(dd, b.ax2); tag[na] = 0u; na++;
+        }
+    }
+    if (a.t == 2u) { for (var k = 0u; k < 3u; k++) { axes[na] = ws_ax(a, k); tag[na] = 10u + k; na++; } }
+    if (b.t == 2u) { for (var k = 0u; k < 3u; k++) { axes[na] = ws_ax(b, k); tag[na] = 20u + k; na++; } }
+    {
+        var ea = 0u;
+        if (a.t == 2u) { ea = 3u; } else if (a.t == 3u || a.t == 4u) { ea = 1u; }
+        var eb = 0u;
+        if (b.t == 2u) { eb = 3u; } else if (b.t == 3u || b.t == 4u) { eb = 1u; }
+        for (var i = 0u; i < ea; i++) {
+            for (var j = 0u; j < eb; j++) {
+                let xa = ws_ax(a, select(i, 2u, ea == 1u));
+                let xb = ws_ax(b, select(j, 2u, eb == 1u));
+                axes[na] = cross(xa, xb); tag[na] = 0u; na++;
+            }
+        }
+    }
+    for (var k = 0u; k < na; k++) {
+        let l = length(axes[k]);
+        if (l < 1e-6) { continue; }
+        var n = axes[k] / l;
+        if (dot(n, ab) < 0.0) { n = -n; }
+        let ov = sat_overlap(a, b, n);
+        if (ov < best - 1e-7) {
+            best = ov;
+            bn = n;
+            face_of = select(select(0u, 1u, tag[k] >= 10u), 2u, tag[k] >= 20u);
+            face_k = tag[k] % 10u;
+        }
+    }
+    if (best < -margin) { return hit; }
+    hit.n = bn;
+
+    if (face_of != 0u && a.t == 2u && b.t == 2u) {
+        var rf = a;
+        var inc = b;
+        var rn = bn;
+        if (face_of == 2u) { rf = b; inc = a; rn = -bn; }
+        let rface = dot(shape_support(rf, rn), rn);
+        var ia = 0u;
+        var best_d = -1.0;
+        for (var k = 0u; k < 3u; k++) {
+            let d = abs(dot(ws_ax(inc, k), rn));
+            if (d > best_d) { best_d = d; ia = k; }
+        }
+        let sg = select(1.0, -1.0, dot(ws_ax(inc, ia), rn) > 0.0);
+        let i1 = (ia + 1u) % 3u;
+        let i2 = (ia + 2u) % 3u;
+        let r1 = (face_k + 1u) % 3u;
+        let r2 = (face_k + 2u) % 3u;
+        for (var c = 0u; c < 4u; c++) {
+            let s1 = select(-1.0, 1.0, (c & 1u) != 0u);
+            let s2 = select(-1.0, 1.0, (c & 2u) != 0u);
+            var pc = inc.c + ws_ax(inc, ia) * (sg * inc.h[ia])
+                + ws_ax(inc, i1) * (s1 * inc.h[i1]) + ws_ax(inc, i2) * (s2 * inc.h[i2]);
+            let d = pc - rf.c;
+            let u1 = clamp(dot(d, ws_ax(rf, r1)), -rf.h[r1], rf.h[r1]);
+            let u2 = clamp(dot(d, ws_ax(rf, r2)), -rf.h[r2], rf.h[r2]);
+            let dz = dot(d, rn);
+            pc = rf.c + ws_ax(rf, r1) * u1 + ws_ax(rf, r2) * u2 + rn * dz;
+            let depth = rface - dot(pc, rn);
+            if (depth < -margin) { continue; }
+            hit.pts[hit.np] = pc + rn * (0.5 * depth);
+            hit.dep[hit.np] = depth;
+            hit.np++;
+        }
+        if (hit.np > 0u) { return hit; }
+    }
+    let pa = shape_support_near(a, bn, cb);
+    let pb = shape_support_near(b, -bn, ca);
+    hit.pts[0] = (pa + pb) * 0.5;
+    hit.dep[0] = best;
+    hit.np = 1u;
+    return hit;
+}
+
+fn add_ext(e: u32, torque: vec3<f32>, force: vec3<f32>) {
+    ext_forces[e + 0u] += torque.x;
+    ext_forces[e + 1u] += torque.y;
+    ext_forces[e + 2u] += torque.z;
+    ext_forces[e + 3u] += force.x;
+    ext_forces[e + 4u] += force.y;
+    ext_forces[e + 5u] += force.z;
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1538,6 +1810,124 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                            sup_w, n_w, f_w, f_n);
         }
     }
+    }
+
+    // ── Body-body contact over the static pair table ──
+    // Mirrors cuda/phyz_kernels.cu; see the comments there.
+    if (cparams.npairs > 0u) {
+        let pair_base = cparams.plane_base + cparams.nplanes * PLANE_STRIDE;
+        let tail = cparams.nworld * nb * CS_STRIDE;
+        for (var p = 0u; p < cparams.npairs; p++) {
+            let pr = pair_base + p * PAIR_STRIDE;
+            let ga = bitcast<u32>(geometry[pr]);
+            let gb2 = bitcast<u32>(geometry[pr + 1u]);
+            let ba = bitcast<u32>(geometry[pr + 2u]);
+            let bb = bitcast<u32>(geometry[pr + 3u]);
+            let ps = tail + (world_idx * cparams.npairs + p) * PAIR_STATE_STRIDE;
+            let sa = world_shape(ga, w_rot[ba], w_pos[ba]);
+            let sb = world_shape(gb2, w_rot[bb], w_pos[bb]);
+            let reach = geometry[pr + 4u] + geometry[pr + 5u] + cparams.margin;
+            var hit: PairHit;
+            hit.np = 0u;
+            let dc = sb.c - sa.c;
+            if (dot(dc, dc) <= reach * reach) {
+                hit = pair_narrow(sa, sb, select(0.0, cparams.margin, cparams.solve_mode == 1u));
+            }
+            if (cparams.solve_mode != 1u) {
+                var k2 = 0u;
+                for (var k = 0u; k < hit.np; k++) {
+                    if (hit.dep[k] > 0.0) { hit.pts[k2] = hit.pts[k]; hit.dep[k2] = hit.dep[k]; k2++; }
+                }
+                hit.np = k2;
+            }
+            let np = hit.np;
+            for (var k = np; k < MAX_PAIR_PTS; k++) {
+                contact_state[ps + k * 3u] = 0.0;
+                contact_state[ps + k * 3u + 1u] = 0.0;
+                contact_state[ps + k * 3u + 2u] = 0.0;
+            }
+            let rb = ps + PAIR_RB_OFF;
+            for (var k = 0u; k < 9u; k++) { contact_state[rb + k] = 0.0; }
+            if (np == 0u) { continue; }
+            let n_w = hit.n;
+            contact_state[rb] = f32(np);
+            contact_state[rb + 1u] = hit.dep[0];
+            contact_state[rb + 2u] = n_w.x;
+            contact_state[rb + 3u] = n_w.y;
+            contact_state[rb + 4u] = n_w.z;
+            contact_state[rb + 5u] = hit.pts[0].x;
+            contact_state[rb + 6u] = hit.pts[0].y;
+            contact_state[rb + 7u] = hit.pts[0].z;
+            var fn_sum = 0.0;
+            let dt = cparams.dt;
+            for (var k = 0u; k < np; k++) {
+                if (hit.dep[k] > contact_state[rb + 1u]) { contact_state[rb + 1u] = hit.dep[k]; }
+                let penetration = hit.dep[k];
+                let r_a = rot_t_mul(w_rot[ba], hit.pts[k] - w_pos[ba]);
+                let r_b = rot_t_mul(w_rot[bb], hit.pts[k] - w_pos[bb]);
+                let v_a = rot_mul(w_rot[ba], w_lin[ba] + cross3(w_omega[ba], r_a));
+                let v_b = rot_mul(w_rot[bb], w_lin[bb] + cross3(w_omega[bb], r_b));
+                let v_rel = v_b - v_a;
+                let v_normal = dot(v_rel, n_w);
+                let m_n = 1.0 / (1.0 / contact_eff_mass(ba, r_a, rot_t_mul(w_rot[ba], n_w))
+                    + 1.0 / contact_eff_mass(bb, r_b, rot_t_mul(w_rot[bb], n_w)));
+                var f_w: vec3<f32>;
+                if (cparams.solve_mode == 1u) {
+                    let slot = ps + k * 3u;
+                    let pf = vec3<f32>(contact_state[slot], contact_state[slot + 1u], contact_state[slot + 2u]);
+                    let tg = contact_tangents(n_w);
+                    let pu = tg[0];
+                    let pw = tg[1];
+                    let ann = f32(np) / max(m_n, 1e-9);
+                    let d_imp = impedance_at(penetration);
+                    let bias = d_imp * cparams.solref_erp * max(penetration, 0.0) / max(dt, 1e-9);
+                    let ee = effective_restitution(cparams.restitution, min(v_normal, 0.0));
+                    let nf = max((bias - (v_normal * (1.0 + ee) - ann * pf.x)) / ann, 0.0);
+                    let m_u = 1.0 / (1.0 / contact_eff_mass(ba, r_a, rot_t_mul(w_rot[ba], pu))
+                        + 1.0 / contact_eff_mass(bb, r_b, rot_t_mul(w_rot[bb], pu)));
+                    let m_w = 1.0 / (1.0 / contact_eff_mass(ba, r_a, rot_t_mul(w_rot[ba], pw))
+                        + 1.0 / contact_eff_mass(bb, r_b, rot_t_mul(w_rot[bb], pw)));
+                    let auu = f32(np) / max(m_u, 1e-9);
+                    let aww = f32(np) / max(m_w, 1e-9);
+                    var tu = -(dot(v_rel, pu) - auu * pf.y) / auu;
+                    var tw = -(dot(v_rel, pw) - aww * pf.z) / aww;
+                    let lim = cparams.friction * nf;
+                    let tn = sqrt(tu * tu + tw * tw);
+                    if (tn > lim) {
+                        let sc = select(0.0, lim / tn, tn > 0.0);
+                        tu = tu * sc;
+                        tw = tw * sc;
+                    }
+                    contact_state[slot] = nf;
+                    contact_state[slot + 1u] = tu;
+                    contact_state[slot + 2u] = tw;
+                    f_w = (n_w * nf + pu * tu + pw * tw) / max(dt, 1e-9);
+                    fn_sum += nf / max(dt, 1e-9);
+                } else {
+                    var kk = min(geometry[ga * GEOM_STRIDE + 8u], geometry[gb2 * GEOM_STRIDE + 8u]) / f32(np);
+                    var dd = min(geometry[ga * GEOM_STRIDE + 9u], geometry[gb2 * GEOM_STRIDE + 9u]) / f32(np);
+                    kk = min(kk, max_stiffness(m_n));
+                    dd = min(dd, max_damping(m_n));
+                    let f_n = max(kk * penetration - dd * v_normal, 0.0);
+                    f_w = n_w * f_n;
+                    let v_tan = v_rel - n_w * v_normal;
+                    let vt = length(v_tan);
+                    if (vt > 1e-6) {
+                        let t_dir = v_tan / vt;
+                        let m_t = 1.0 / (1.0 / contact_eff_mass(ba, r_a, rot_t_mul(w_rot[ba], t_dir))
+                            + 1.0 / contact_eff_mass(bb, r_b, rot_t_mul(w_rot[bb], t_dir)));
+                        let f_t = min(coulomb(cparams.friction * f_n, vt), max_damping(m_t) * vt);
+                        f_w = f_w - t_dir * f_t;
+                    }
+                    fn_sum += f_n;
+                }
+                let fb = rot_t_mul(w_rot[bb], f_w);
+                add_ext(ef_env_base + bb * 6u, cross3(r_b, fb), fb);
+                let fa = rot_t_mul(w_rot[ba], -f_w);
+                add_ext(ef_env_base + ba * 6u, cross3(r_a, fa), fa);
+            }
+            contact_state[rb + 8u] = fn_sum;
+        }
     }
 }
 "#;

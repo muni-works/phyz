@@ -15,8 +15,8 @@ use cudarc::driver::{
 use cudarc::nvrtc::CompileOptions;
 
 use super::{
-    AbaArgs, BLOCK_SIZE, ContactArgs, FkArgs, IntegrateArgs, KERNEL_SOURCE, KernelBackend, ObsArgs,
-    PdArgs, PolicyArgs,
+    AbaArgs, BLOCK_SIZE, ContactArgs, FkArgs, IntegrateArgs, KERNEL_SOURCE, KernelBackend,
+    LocoArgs, ObsArgs, PdArgs, PolicyArgs,
 };
 
 /// A CUDA device, stream and the four compiled kernels.
@@ -35,6 +35,7 @@ pub struct CudaBackend {
     fk: CudaFunction,
     obs: CudaFunction,
     policy: CudaFunction,
+    loco: CudaFunction,
     lat_pd: CudaFunction,
     lat_gather: CudaFunction,
     /// False when the context could not give us a capturable stream and we
@@ -191,6 +192,7 @@ impl CudaBackend {
             fk: load("phyz_fk")?,
             obs: load("phyz_obs")?,
             policy: load("phyz_policy")?,
+            loco: load("phyz_loco")?,
             lat_pd: load("phyz_lat_pd")?,
             lat_gather: load("phyz_lat_gather")?,
             ctx,
@@ -752,6 +754,39 @@ impl KernelBackend for CudaBackend {
                 .launch(cfg(a.nworld))
         };
         r.map(|_| ()).map_err(err("launch phyz_lat_gather"))
+    }
+
+    fn launch_loco(
+        &self,
+        a: LocoArgs,
+        task: &Self::Buffer,
+        q: &mut Self::Buffer,
+        v: &mut Self::Buffer,
+        wstate: &mut Self::Buffer,
+        rollout: &mut Self::Buffer,
+        targets: &mut Self::Buffer,
+        contact_state: &mut Self::Buffer,
+    ) -> Result<(), String> {
+        // SAFETY: as in launch_pd, against `phyz_loco`.
+        let r = unsafe {
+            self.stream
+                .launch_builder(&self.loco)
+                .arg(&a.nworld)
+                .arg(&a.nq)
+                .arg(&a.nv)
+                .arg(&a.nbodies)
+                .arg(&a.npairs)
+                .arg(&a.mode)
+                .arg(task)
+                .arg(q)
+                .arg(v)
+                .arg(wstate)
+                .arg(rollout)
+                .arg(targets)
+                .arg(contact_state)
+                .launch(cfg(a.nworld))
+        };
+        r.map(|_| ()).map_err(err("launch phyz_loco"))
     }
 
     fn launch_fk(

@@ -63,6 +63,15 @@ pub fn assemble(
             mass[(i, i)] += ifric[i];
         }
     }
+    // Opt-in implicit actuator velocity feedback (MJCF implicit integrators):
+    // the contact impulse must see the same `M + dt·K_v` the dynamics step
+    // integrates, or a stance leg's servo damping and the contact disagree.
+    // Skipped entirely when no actuator opts in.
+    if let Some(iact) = model.implicit_actuator_diag() {
+        for i in 0..nv {
+            mass[(i, i)] += iact[i];
+        }
+    }
     let inv_mass = invert_symmetric(&mass);
 
     // Per-contact 3 x nv constraint Jacobian, rows ordered [normal, u, w].

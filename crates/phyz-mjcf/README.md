@@ -56,14 +56,18 @@ rigid-body models.
 
 | Area | Support |
 | --- | --- |
-| `<compiler>` | `angle`, `coordinate` (local only), `eulerseq`, `meshdir`, `assetdir` |
-| `<option>` | `gravity`, `timestep` |
+| `<compiler>` | `angle` (default `degree`, as MuJoCo), `coordinate` (local only), `eulerseq`, `meshdir`, `assetdir` |
+| `<option>` | `gravity`, `timestep`, `integrator` (`implicit`/`implicitfast` → implicit actuator velocity feedback) |
 | `<default>` | named classes, arbitrary nesting with inheritance, `class` and `childclass` |
 | Bodies | `<body>`, `<inertial>` (`diaginertia` and `fullinertia`); inertia is derived from geoms + `density` when `<inertial>` is absent |
-| Joints | `hinge`, `slide`, `ball`, `free`, `<freejoint>`, `range`/`limited`, `damping`, `armature`, `stiffness`, `springref`, `frictionloss` |
+| Joints | `hinge`, `slide`, `ball`, `free`, `<freejoint>`, `range`/`limited` (implicit limits), `ref`, `damping`, `armature`, `stiffness`, `springref`, `frictionloss` |
 | Orientation | `quat`, `euler` (with `eulerseq` case rules), `axisangle`, `xyaxes`, `zaxis`, `fromto` |
 | Geoms | `sphere`, `capsule`, `box`, `cylinder`, `plane`, `mesh` |
-| Actuators | `motor`, `position`, `velocity`, `general` (joint transmissions) |
+| Actuators | `motor`, `position`, `velocity`, `general` (joint and fixed-tendon transmissions; `biasprm[0]`) |
+| Equality | `connect`, `weld`, `joint` (linear `polycoef`), `tendon` (fixed tendons), with `solref[0]` as the relaxation time |
+| Tendons | `<fixed>`: passive `stiffness`/`damping`/`springlength`, actuator transmissions |
+| Contact | `<exclude>`; `<pair>` geoms are made collidable |
+| Keyframes | `<key>` `qpos`/`qvel`/`ctrl` → `MjcfLoader::keyframe_state` |
 | Sensors | `<sensor>` elements recorded as `SensorElement` |
 | Assets | `<mesh>` (STL binary/ASCII, OBJ) |
 | Files | `<include>`, with cycle detection |
@@ -92,15 +96,24 @@ it.
 
 **Blocked on `phyz-collision`:**
 
-- `<hfield>`: there is no heightfield collision shape, so heightfield geoms are
-  dropped.
 - Meshes are loaded and become `Geometry::Mesh`, which phyz-collision treats as
   a convex hull. Non-convex meshes will collide as their hull.
 - `ellipsoid` geoms have no phyz equivalent.
 
-**Parsed and recorded, but not simulated** — phyz has no representation for
-these, so they are noted and skipped: `<equality>`, `<tendon>`, `<contact>`,
-`<keyframe>`.
+**Simulated, with these limits** (see `docs/mujoco-parity.md`):
+
+- Equality constraints are enforced by `Simulator::step_with_contacts` as a
+  soft velocity projection after the contact solve (through `phyz-loop`),
+  not inside it; `site1`/`site2` endpoints, `distance` and `flex` equalities
+  are skipped and reported. Nonlinear `polycoef` terms are ignored.
+- Fixed-tendon `range` limits are not enforced; spatial tendons and their
+  actuators are not supported (the actuator is kept with zero gear so
+  control indices still line up).
+- `<pair>` per-pair `condim`/`friction`/`solref` overrides are ignored, and
+  pair geoms also collide outside their pair.
+- `<hfield>` is still dropped: phyz has heightfield ground contact
+  (`Simulator::step_with_contacts_heightfield`), but the loader does not yet
+  build one from the asset.
 
 **Not modelled:**
 

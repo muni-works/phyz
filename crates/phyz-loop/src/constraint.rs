@@ -93,6 +93,10 @@ pub enum LoopKind {
     /// Six rows: the anchor points coincide *and* the relative orientation is
     /// held at the value captured when the constraint was built. A rigid weld.
     Weld,
+    /// One row: `Σ cᵢ q[jᵢ] + offset = 0` over single-DOF joints — MuJoCo's
+    /// `<equality joint>` (linear `polycoef`) and fixed-tendon equality. The
+    /// anchors are unused.
+    Linear,
 }
 
 /// A loop-closure constraint between two anchors.
@@ -118,9 +122,26 @@ pub struct LoopConstraint {
     /// Storing the *relative* rotation rather than two absolute ones is what
     /// makes the constraint invariant to rigidly rotating the whole mechanism.
     pub target_rel_rot: Mat3,
+    /// For [`LoopKind::Linear`]: `(joint index, coefficient)` terms.
+    pub linear_terms: Vec<(usize, f64)>,
+    /// For [`LoopKind::Linear`]: the constant term.
+    pub linear_offset: f64,
 }
 
 impl LoopConstraint {
+    /// A 1-row joint-space linear constraint `Σ cᵢ q[jᵢ] + offset = 0`.
+    pub fn linear(name: &str, terms: Vec<(usize, f64)>, offset: f64) -> Self {
+        Self {
+            name: name.to_string(),
+            anchor_a: Anchor::world(Vec3::zeros()),
+            anchor_b: Anchor::world(Vec3::zeros()),
+            kind: LoopKind::Linear,
+            target_rel_rot: Mat3::identity(),
+            linear_terms: terms,
+            linear_offset: offset,
+        }
+    }
+
     /// A 3-row point-coincidence ("ball joint") loop closure.
     pub fn point(name: &str, anchor_a: Anchor, anchor_b: Anchor) -> Self {
         Self {
@@ -129,6 +150,8 @@ impl LoopConstraint {
             anchor_b,
             kind: LoopKind::Point,
             target_rel_rot: Mat3::identity(),
+            linear_terms: Vec::new(),
+            linear_offset: 0.0,
         }
     }
 
@@ -157,6 +180,8 @@ impl LoopConstraint {
             anchor_b,
             kind: LoopKind::Weld,
             target_rel_rot: ra.transpose() * rb,
+            linear_terms: Vec::new(),
+            linear_offset: 0.0,
         }
     }
 
@@ -165,7 +190,60 @@ impl LoopConstraint {
         match self.kind {
             LoopKind::Point => 3,
             LoopKind::Weld => 6,
+            LoopKind::Linear => 1,
         }
+    }
+}
+
+/// Body-or-world anchor for a model equality endpoint.
+fn model_anchor(body: Option<usize>, offset: Vec3) -> Anchor {
+    match body {
+        Some(b) => Anchor::body(b, offset),
+        None => Anchor::world(offset),
+    }
+}
+
+impl LoopConstraintSet {
+    /// The set a model's [`phyz_model::Model::equalities`] describe, in
+    /// declaration order, with each constraint's time constant alongside.
+    pub fn from_model(model: &Model) -> (Self, Vec<f64>) {
+        let mut set = Self::new();
+        let mut timeconsts = Vec::with_capacity(model.equalities.len());
+        for eq in &model.equalities {
+            let c = match &eq.kind {
+                phyz_model::EqualityKind::Connect {
+                    body1,
+                    body2,
+                    anchor1,
+                    anchor2,
+                } => LoopConstraint::point(
+                    &eq.name,
+                    Anchor::body(*body1, *anchor1),
+                    model_anchor(*body2, *anchor2),
+                ),
+                phyz_model::EqualityKind::Weld {
+                    body1,
+                    body2,
+                    anchor1,
+                    anchor2,
+                    rel_rot,
+                } => LoopConstraint {
+                    name: eq.name.clone(),
+                    anchor_a: Anchor::body(*body1, *anchor1),
+                    anchor_b: model_anchor(*body2, *anchor2),
+                    kind: LoopKind::Weld,
+                    target_rel_rot: *rel_rot,
+                    linear_terms: Vec::new(),
+                    linear_offset: 0.0,
+                },
+                phyz_model::EqualityKind::Linear { terms, offset } => {
+                    LoopConstraint::linear(&eq.name, terms.clone(), *offset)
+                }
+            };
+            set.push(c);
+            timeconsts.push(eq.timeconst);
+        }
+        (set, timeconsts)
     }
 }
 
@@ -254,6 +332,18 @@ pub fn assemble(model: &Model, state: &State, constraints: &LoopConstraintSet) -
 
     let mut row = 0;
     for c in &constraints.constraints {
+        if c.kind == LoopKind::Linear {
+            // Linear in q: J is the coefficient row, Jdot = 0.
+            let mut err = c.linear_offset;
+            for &(j, coef) in &c.linear_terms {
+                let col = model.v_offsets[j];
+                jacobian.set(row, col, jacobian.get(row, col) + coef);
+                err += coef * state.q[model.q_offsets[j]];
+            }
+            position_error[row] = err;
+            row += 1;
+            continue;
+        }
         let pa = world_point(&kin.xforms, c.anchor_a);
         let pb = world_point(&kin.xforms, c.anchor_b);
 

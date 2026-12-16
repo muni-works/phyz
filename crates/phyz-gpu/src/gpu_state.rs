@@ -42,6 +42,9 @@ pub struct GpuState {
     pub contact_state_buffer: wgpu::Buffer,
     /// Body count per world.
     pub nbodies: usize,
+    /// Capacity of the per-pair tail of `contact_state_buffer`: every shape
+    /// pair the model allows ([`crate::layout::body_contact_pairs`]).
+    pub max_pairs: usize,
 
     // Staging buffers for CPU ↔ GPU transfer
     /// Host-visible staging buffer for reading `q` back.
@@ -116,9 +119,12 @@ impl GpuState {
         });
 
         // Contact state: CONTACT_STATE_STRIDE floats per body per environment.
-        let contact_state_size =
-            (nworld * nbodies * crate::layout::CONTACT_STATE_STRIDE * std::mem::size_of::<f32>())
-                .max(4) as u64;
+        // Per-body blocks, then the body-body pair tail (see layout.rs).
+        let max_pairs = crate::layout::body_contact_pairs(model).len();
+        let contact_state_size = ((nworld * nbodies * crate::layout::CONTACT_STATE_STRIDE
+            + nworld * max_pairs * crate::layout::PAIR_STATE_STRIDE)
+            * std::mem::size_of::<f32>())
+        .max(4) as u64;
         let contact_state_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("contact_state_buffer"),
             size: contact_state_size,
@@ -163,6 +169,7 @@ impl GpuState {
             ext_forces_buffer,
             contact_state_buffer,
             nbodies,
+            max_pairs,
             q_staging,
             v_staging,
             contact_staging,
@@ -254,14 +261,10 @@ impl GpuState {
     /// Download the per-body contact state written by the contact pass.
     ///
     /// Returns `nworld * nbodies * CONTACT_STATE_STRIDE` f32 in body-major
-    /// order within each world (see
+    /// order within each world, followed by the body-body pair tail (see
     /// [`crate::layout::CONTACT_STATE_STRIDE`] for the layout).
     pub async fn download_contact_states(&self) -> Result<Vec<f32>, String> {
-        let size = (self.nworld
-            * self.nbodies
-            * crate::layout::CONTACT_STATE_STRIDE
-            * std::mem::size_of::<f32>())
-        .max(4) as u64;
+        let size = self.contact_staging.size();
 
         let mut encoder = self
             .device

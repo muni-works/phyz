@@ -416,6 +416,41 @@ fn proximal_admm(
     }
 }
 
+/// Velocity-level soft projection for a time-stepping simulator.
+///
+/// Returns the `v` closest to `v_target` in the mass metric with
+/// `J v = −c / τ` row by row, where `c` is the position residual at
+/// `state.q` and `τ` the constraint's time constant (`timeconsts[k]` for the
+/// `k`-th constraint): one step of that velocity integrates the residual to
+/// `c (1 − dt/τ)`, so drift relaxes over `τ` the way a MuJoCo soft equality
+/// with `solref = (τ, 1)` does. `state` supplies the configuration the
+/// Jacobian is taken at; its velocity is not read.
+pub fn project_velocity_soft(
+    model: &Model,
+    state: &State,
+    constraints: &LoopConstraintSet,
+    timeconsts: &[f64],
+    v_target: &DVec,
+    cfg: &LoopSolverConfig,
+) -> DVec {
+    let system = assemble(model, state, constraints);
+    let m = system.nrows();
+    if m == 0 {
+        return v_target.clone();
+    }
+    let mut b = DVec::zeros(m);
+    let mut row = 0;
+    for (k, c) in constraints.constraints.iter().enumerate() {
+        let tau = timeconsts.get(k).copied().unwrap_or(0.02).max(model.dt);
+        for _ in 0..c.nrows() {
+            b[row] = -system.position_error[row] / tau;
+            row += 1;
+        }
+    }
+    let mass = crba(model, state);
+    proximal_admm(&mass, &system.jacobian, v_target, &b, cfg).x
+}
+
 /// One constrained timestep: solve, then semi-implicit Euler.
 ///
 /// The integrator is `phyz_rigid::semi_implicit_euler`, unmodified — the whole

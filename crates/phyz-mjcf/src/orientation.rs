@@ -20,9 +20,10 @@ pub struct AngleConfig {
 }
 
 impl Default for AngleConfig {
+    /// MuJoCo's defaults: `angle="degree"`, `eulerseq="xyz"`.
     fn default() -> Self {
         Self {
-            degrees: false,
+            degrees: true,
             eulerseq: "xyz".to_string(),
         }
     }
@@ -225,6 +226,11 @@ mod tests {
     }
 
     #[test]
+    fn default_is_mujocos_degrees() {
+        assert!(AngleConfig::default().degrees);
+    }
+
+    #[test]
     fn absent_orientation_is_none() {
         let r = parse_orientation(&attrs(&[("pos", "1 2 3")]), "body", &AngleConfig::default());
         assert!(r.unwrap().is_none());
@@ -273,7 +279,10 @@ mod tests {
 
     #[test]
     fn axisangle_matches_equivalent_quat() {
-        let cfg = AngleConfig::default();
+        let cfg = AngleConfig {
+            degrees: false,
+            ..AngleConfig::default()
+        };
         let aa = parse_orientation(
             &attrs(&[("axisangle", "0 0 1 1.5707963267948966")]),
             "body",

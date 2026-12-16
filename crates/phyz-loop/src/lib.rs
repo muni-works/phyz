@@ -80,5 +80,6 @@ pub use constraint::{
 };
 pub use mobility::{MobilitySpace, grubler, mobility};
 pub use solver::{
-    LoopSolution, LoopSolverConfig, Stabilization, constraint_rank, project_velocity, solve, step,
+    LoopSolution, LoopSolverConfig, Stabilization, constraint_rank, project_velocity,
+    project_velocity_soft, solve, step,
 };

@@ -7,8 +7,8 @@
 //! dynamics on any machine.
 
 use super::{
-    AbaArgs, ContactArgs, FkArgs, IntegrateArgs, KernelBackend, ObsArgs, PdArgs, PolicyArgs,
-    StepImpulseArgs,
+    AbaArgs, ContactArgs, FkArgs, IntegrateArgs, KernelBackend, LocoArgs, ObsArgs, PdArgs,
+    PolicyArgs, StepImpulseArgs,
 };
 
 unsafe extern "C" {
@@ -165,6 +165,22 @@ unsafe extern "C" {
         q: *const f32,
         v: *const f32,
         out: *mut f32,
+    );
+    fn phyz_host_loco(
+        n_threads: u32,
+        nworld: u32,
+        nq: u32,
+        nv: u32,
+        nb: u32,
+        npairs: u32,
+        mode: u32,
+        task: *const f32,
+        q: *mut f32,
+        v: *mut f32,
+        wstate: *mut f32,
+        rollout: *mut f32,
+        targets: *mut f32,
+        contact_state: *mut f32,
     );
     fn phyz_host_fk(
         n_threads: u32,
@@ -613,6 +629,40 @@ impl KernelBackend for HostBackend {
                 q.as_ptr(),
                 v.as_ptr(),
                 out.as_mut_ptr(),
+            );
+        }
+        Ok(())
+    }
+
+    fn launch_loco(
+        &self,
+        a: LocoArgs,
+        task: &Vec<f32>,
+        q: &mut Vec<f32>,
+        v: &mut Vec<f32>,
+        wstate: &mut Vec<f32>,
+        rollout: &mut Vec<f32>,
+        targets: &mut Vec<f32>,
+        contact_state: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        // SAFETY: as in launch_pd, against `phyz_host_loco`; every buffer was
+        // sized by `BatchSim::enable_loco` for the extents passed here.
+        unsafe {
+            phyz_host_loco(
+                a.nworld,
+                a.nworld,
+                a.nq,
+                a.nv,
+                a.nbodies,
+                a.npairs,
+                a.mode,
+                task.as_ptr(),
+                q.as_mut_ptr(),
+                v.as_mut_ptr(),
+                wstate.as_mut_ptr(),
+                rollout.as_mut_ptr(),
+                targets.as_mut_ptr(),
+                contact_state.as_mut_ptr(),
             );
         }
         Ok(())

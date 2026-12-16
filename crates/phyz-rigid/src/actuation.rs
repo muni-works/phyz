@@ -36,6 +36,21 @@ pub fn add_passive_forces(model: &Model, state: &State, qfrc: &mut DVec) {
             qfrc[v_idx + k] += joint.passive_force(k, q, qd);
         }
     }
+    // Fixed tendons: f = -k (L - L0) - d L̇, applied through the coefficients.
+    for t in &model.tendons {
+        if t.stiffness == 0.0 && t.damping == 0.0 {
+            continue;
+        }
+        let (mut len, mut speed) = (0.0, 0.0);
+        for &(j, c) in &t.terms {
+            len += c * state.q[model.q_offsets[j]];
+            speed += c * state.v[model.v_offsets[j]];
+        }
+        let f = -t.stiffness * (len - t.spring_length) - t.damping * speed;
+        for &(j, c) in &t.terms {
+            qfrc[model.v_offsets[j]] += c * f;
+        }
+    }
 }
 
 /// Armature (rotor) inertia for each velocity DOF.
