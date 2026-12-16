@@ -11,13 +11,13 @@
 //!
 //! This pass runs inside the step (once per physics step, one thread per
 //! world, in the fused kernel and in the per-pass sequence alike), so one
-//! [`BatchSim::step_many`](crate::cuda::BatchSim::step_many)`(sub)` covers
+//! `BatchSim::step_many``(sub)` covers
 //! the whole control period. Per world and step `G`:
 //!
 //! - the state at the start of the step goes into a q/v history ring;
 //! - the PD target is the one published for the control period containing
 //!   `G − act_lat`, or the spec's default pose while `G − act_lat < G0`
-//!   (`G0` = the world's reset step, [`BatchSim::latency_reset`]);
+//!   (`G0` = the world's reset step, `BatchSim::latency_reset`);
 //! - the PD reads the state at `max(G − pd_lag, G0)` from the ring;
 //! - `τ = kp (target − q) − kd q̇`, Coulomb joint friction `min(jf, |τ|)`
 //!   subtracted, clamp to ± effort — in f64, written to `ctrl` with every
@@ -26,12 +26,12 @@
 //! - an optional gantry pin holds the free base (`q[0..6]` set, `v[0..6]` 0);
 //! - `τ / sub` accumulates into the period's mean torque.
 //!
-//! [`BatchSim::latency_readout`] returns, per world, `q`, `v`, the mean
+//! `BatchSim::latency_readout` returns, per world, `q`, `v`, the mean
 //! torque, the delayed state at `G − min(G − G0, obs_lat)` and the state at
 //! the start of the period's last step — one launch and one copy.
 //!
-//! [`BatchSim::latency_reset`]: crate::cuda::BatchSim::latency_reset
-//! [`BatchSim::latency_readout`]: crate::cuda::BatchSim::latency_readout
+//! (`BatchSim` lives in `crate::cuda`, built with the `cuda` or `cuda-host`
+//! feature.)
 
 /// Shape of the actuator, fixed for the simulator's life.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,21 +60,18 @@ impl LatencyPdSpec {
         self.q_idx.len()
     }
 
-    /// Floats per world in the `par` row [`BatchSim::set_latency_params`]
+    /// Floats per world in the `par` row `BatchSim::set_latency_params`
     /// takes: `kp[nj] kd[nj] jfric[nj] push_f[3] push_t[3] pin_flag pin_q[6]`.
-    ///
-    /// [`BatchSim::set_latency_params`]: crate::cuda::BatchSim::set_latency_params
     pub fn par_stride(&self) -> usize {
         3 * self.nj() + 13
     }
 
-    /// Floats per world in [`BatchSim::latency_readout`]'s result.
-    ///
-    /// [`BatchSim::latency_readout`]: crate::cuda::BatchSim::latency_readout
+    /// Floats per world in `BatchSim::latency_readout`'s result.
     pub fn readout_stride(&self, nq: usize, nv: usize) -> usize {
         3 * (nq + nv) + self.nj()
     }
 
+    #[cfg(any(feature = "cuda", feature = "cuda-host"))]
     pub(crate) fn check(&self, nq: usize, nv: usize) -> Result<(), String> {
         let n = self.nj();
         if n == 0 || self.v_idx.len() != n || self.default.len() != n || self.effort.len() != n {
@@ -96,6 +93,7 @@ impl LatencyPdSpec {
     }
 
     /// The packed table the kernel reads (see `lat_pd_thread`).
+    #[cfg(any(feature = "cuda", feature = "cuda-host"))]
     pub(crate) fn pack_table(&self) -> Vec<f32> {
         let u = |x: usize| f32::from_bits(x as u32);
         let mut t = vec![u(self.ring), u(self.target_ring), u(self.sub), u(self.nj())];

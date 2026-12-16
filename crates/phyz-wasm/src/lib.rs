@@ -910,6 +910,7 @@ impl WasmEnsembleSim {
     }
 
     /// Second bob endpoint positions as flat [x0,y0,z0, ...].
+    #[allow(clippy::needless_range_loop)]
     pub fn endpoint_positions(&self) -> Vec<f64> {
         let l1 = 1.0;
         let l2 = 1.0;

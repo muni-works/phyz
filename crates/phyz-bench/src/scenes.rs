@@ -203,6 +203,7 @@ pub fn load_ant() -> Model {
 
 /// Initial state for a scene — deliberately away from equilibrium so the
 /// dynamics are actually exercised.
+#[allow(clippy::needless_range_loop)]
 pub fn initial_state(scene: Scene, model: &Model) -> State {
     let mut state = model.default_state();
     match scene {

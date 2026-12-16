@@ -157,6 +157,7 @@ impl SU2 {
     }
 
     /// Normalize to unit quaternion.
+    #[allow(clippy::needless_range_loop)]
     fn normalize(&mut self) {
         let norm = (self.q[0] * self.q[0]
             + self.q[1] * self.q[1]

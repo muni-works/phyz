@@ -499,8 +499,8 @@ fn background(alpha: f64, charges: &[f64], volume: f64) -> Contribution {
     let e = -KE_COULOMB * PI * qtot * qtot / (2.0 * alpha * alpha * volume);
     acc.energy = e;
     // E ∝ 1/V, so Tr W = −3V dE/dV = 3 E, split isotropically.
-    for a in 0..3 {
-        acc.virial[a][a] += e;
+    for (a, row) in acc.virial.iter_mut().enumerate() {
+        row[a] += e;
     }
     acc
 }

@@ -68,6 +68,7 @@ impl Su3Lattice {
     }
 
     /// Hot start: links drawn uniformly (Haar) from SU(3).
+    #[allow(clippy::needless_range_loop)]
     pub fn hot(dims: [usize; 4], beta: f64, seed: u64) -> Self {
         let mut lat = Self::cold(dims, beta, seed);
         let n = lat.n_sites();
@@ -371,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn links_stay_in_su3() {
         let mut lat = Su3Lattice::hot([4, 4, 4, 4], 5.7, 3);
         lat.update(2);

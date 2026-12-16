@@ -42,6 +42,7 @@ fn sphere(radius: f64, mass: f64) -> Model {
     model
 }
 
+#[allow(clippy::needless_range_loop)]
 fn boxes(n: usize, half: f64, masses: &[f64]) -> Model {
     let mut b = ModelBuilder::new()
         .gravity(Vec3::new(0.0, 0.0, -GRAVITY))

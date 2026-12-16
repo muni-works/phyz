@@ -318,6 +318,7 @@ fn a_nonsense_margin_is_clamped() {
 /// `find_contacts` reported band contacts on only 4 of 158 body-body contacts
 /// through a humanoid fall.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn the_margin_survives_the_broad_phase() {
     let inertia = SpatialInertia::new(1.0, Vec3::zeros(), Mat3::identity() * 0.01);
     let mut model = ModelBuilder::new()
