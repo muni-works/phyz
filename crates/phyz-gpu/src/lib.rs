@@ -20,6 +20,8 @@ pub mod gpu_state;
 pub mod interop;
 pub mod latency_pd;
 pub mod layout;
+pub mod loco;
+pub mod loco_pipeline;
 pub mod pd_pipeline;
 pub mod policy_pipeline;
 pub mod shaders;

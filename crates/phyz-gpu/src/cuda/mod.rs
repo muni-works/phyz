@@ -234,6 +234,23 @@ pub struct ObsArgs {
     pub n_wc: u32,
 }
 
+/// Scalar arguments of the locomotion task pass (`crate::loco`).
+#[derive(Debug, Clone, Copy)]
+pub struct LocoArgs {
+    /// Worlds.
+    pub nworld: u32,
+    /// Position width.
+    pub nq: u32,
+    /// Velocity width.
+    pub nv: u32,
+    /// Bodies per world.
+    pub nbodies: u32,
+    /// Body-body pairs in the contact-state tail.
+    pub npairs: u32,
+    /// 0 = control step, 1 = close the rollout.
+    pub mode: u32,
+}
+
 /// Scalar arguments of the policy pass.
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyArgs {
@@ -543,6 +560,21 @@ pub trait KernelBackend {
         obs: &mut Self::Buffer,
     ) -> Result<(), String>;
 
+    /// Locomotion task pass: `nworld` threads — close the previous step
+    /// (reward, done, reset), observe, policy, PD targets. See `crate::loco`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_loco(
+        &self,
+        args: LocoArgs,
+        task: &Self::Buffer,
+        q: &mut Self::Buffer,
+        v: &mut Self::Buffer,
+        wstate: &mut Self::Buffer,
+        rollout: &mut Self::Buffer,
+        targets: &mut Self::Buffer,
+        contact_state: &mut Self::Buffer,
+    ) -> Result<(), String>;
+
     /// Policy pass: `nworld` threads — MLP, Gaussian sample, PD targets.
     #[allow(clippy::too_many_arguments)]
     fn launch_policy(
@@ -759,6 +791,15 @@ pub struct BatchSim<B: KernelBackend> {
     /// The last `enable_contact` inputs, so body-body contact can be
     /// switched on after (or before) the surface is chosen.
     last_contact: Option<LastContact>,
+    /// The device-resident locomotion task ([`BatchSim::enable_loco`]).
+    loco: Option<LocoPass<B>>,
+}
+
+struct LocoPass<B: KernelBackend> {
+    spec: crate::loco::LocoSpec,
+    task: B::Buffer,
+    wstate: B::Buffer,
+    rollout: B::Buffer,
 }
 
 type LastContact = (
@@ -945,6 +986,7 @@ impl<B: KernelBackend> BatchSim<B> {
             body_pairs: Vec::new(),
             max_pairs,
             last_contact: None,
+            loco: None,
             graphs_enabled: !matches!(
                 std::env::var("PHYZ_CUDA_GRAPHS").as_deref(),
                 Ok("0") | Ok("off") | Ok("false")
@@ -1527,6 +1569,115 @@ impl<B: KernelBackend> BatchSim<B> {
             self.model.nbodies(),
             self.body_pairs.len(),
         ))
+    }
+
+    /// Put a locomotion task's whole control step on device (`crate::loco`):
+    /// reward, terminal / timeout and reset, observation, policy and PD
+    /// targets, one launch per control period. PD control must already be
+    /// enabled on exactly `spec`'s joints, in its order
+    /// ([`crate::loco::LocoSpec::pd_dofs`]). `weights` is the flat policy
+    /// ([`crate::loco::LocoSpec::n_weights`]); `seed` the per-world RNG.
+    pub fn enable_loco(
+        &mut self,
+        spec: crate::loco::LocoSpec,
+        weights: &[f32],
+        seed: u64,
+    ) -> Result<(), String> {
+        spec.validate(&self.model)?;
+        let pd = self
+            .pd
+            .as_ref()
+            .ok_or("enable_loco needs enable_pd_control first")?;
+        if pd.n_dofs != spec.n_act() {
+            return Err(format!(
+                "loco drives {} joints but PD has {} DOFs",
+                spec.n_act(),
+                pd.n_dofs
+            ));
+        }
+        let task_h = spec.pack(weights)?;
+        let mut task = self.backend.alloc(task_h.len())?;
+        census::upload();
+        self.backend.upload(&mut task, &task_h)?;
+        let ws_h = spec.initial_wstate(self.nworld, seed);
+        let mut wstate = self.backend.alloc(ws_h.len())?;
+        census::upload();
+        self.backend.upload(&mut wstate, &ws_h)?;
+        let rollout = self
+            .backend
+            .alloc((spec.horizon * self.nworld * spec.row()).max(1))?;
+        self.loco = Some(LocoPass {
+            spec,
+            task,
+            wstate,
+            rollout,
+        });
+        self.invalidate_graph();
+        Ok(())
+    }
+
+    /// Replace the policy weights (a new learner iteration). One upload.
+    pub fn set_loco_weights(&mut self, weights: &[f32]) -> Result<(), String> {
+        let l = self.loco.as_mut().ok_or("loco not enabled")?;
+        let task_h = l.spec.pack(weights)?;
+        census::upload();
+        self.backend.upload(&mut l.task, &task_h)
+    }
+
+    /// One control period on device: the task pass, then `decimation`
+    /// physics steps through `step_many`. No host synchronisation.
+    pub fn loco_period(&mut self, decimation: usize) -> Result<(), String> {
+        self.launch_loco(0)?;
+        self.step_many(decimation)
+    }
+
+    /// Close the rollout: reward and done for its last step, then rewind
+    /// the slot counter. Call after the final `loco_period` of a rollout.
+    pub fn loco_close(&mut self) -> Result<(), String> {
+        self.launch_loco(1)
+    }
+
+    fn launch_loco(&mut self, mode: u32) -> Result<(), String> {
+        let args = LocoArgs {
+            nworld: self.nworld as u32,
+            nq: self.model.nq as u32,
+            nv: self.model.nv as u32,
+            nbodies: self.model.nbodies() as u32,
+            npairs: self.body_pairs.len() as u32,
+            mode,
+        };
+        let l = self.loco.as_mut().ok_or("loco not enabled")?;
+        let pd = self.pd.as_mut().ok_or("loco needs PD control")?;
+        census::kernel();
+        self.backend.launch_loco(
+            args,
+            &l.task,
+            &mut self.q,
+            &mut self.v,
+            &mut l.wstate,
+            &mut l.rollout,
+            &mut pd.targets,
+            &mut self.contact_state,
+        )
+    }
+
+    /// The rollout buffer, `[T][nworld][row]` (see `crate::loco`): one bulk
+    /// download, the only per-rollout transfer the collector makes.
+    pub fn readback_rollout(&self) -> Result<Vec<f32>, String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        census::sync();
+        self.backend.synchronize()?;
+        census::download();
+        self.backend.download(&l.rollout)
+    }
+
+    /// Per-world task state (episode counters and returns; see `crate::loco`).
+    pub fn readback_loco_state(&self) -> Result<Vec<f32>, String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        census::sync();
+        self.backend.synchronize()?;
+        census::download();
+        self.backend.download(&l.wstate)
     }
 
     /// Replace the contact terrain in place. Same contract as

@@ -147,7 +147,9 @@ impl PdPipeline {
         let targets_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pd_targets"),
             size: ((nworld * n_dofs).max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
 
@@ -223,6 +225,12 @@ impl PdPipeline {
             nworld,
             n_dofs,
         })
+    }
+
+    /// The device targets buffer, `nworld × n_dofs` f32 (written by the
+    /// locomotion pass as well as by [`Self::set_targets`]).
+    pub fn targets_buffer(&self) -> &wgpu::Buffer {
+        &self.targets_buffer
     }
 
     /// Upload per-environment position targets (`targets[env][dof]`, in the

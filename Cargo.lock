@@ -3277,6 +3277,7 @@ dependencies = [
  "phyz-mjcf",
  "phyz-model",
  "phyz-rigid",
+ "phyz-urdf",
  "pollster",
  "tang-tensor",
  "tang-train",
