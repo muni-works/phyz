@@ -34,8 +34,27 @@ pub struct Actuator {
     pub bias_q: f64,
     /// Coefficient on joint velocity. `-kv` for a servo, else 0.
     pub bias_v: f64,
+    /// Constant bias term (MuJoCo `biasprm[0]`, plus `bias_q·ref` for a
+    /// joint with a `ref` offset).
+    pub bias_0: f64,
     /// Force limits applied after the affine law, or `None` if unlimited.
     pub force_range: Option<[f64; 2]>,
+    /// Fixed-tendon transmission, as `(joint index, coefficient)` terms.
+    ///
+    /// Empty (the default) for a joint transmission, which is what
+    /// [`Self::joint_idx`] then names. Non-empty for MuJoCo's
+    /// `<general tendon="...">` on a `<fixed>` tendon: the actuator's length is
+    /// `L = Σ cᵢ qᵢ`, its force `f` is evaluated from `(L, L̇)` by the same
+    /// affine law, and each joint receives `cᵢ f`. `joint_idx` is ignored.
+    pub tendon: Vec<(usize, f64)>,
+    /// Integrate this actuator's velocity feedback (`gear·bias_v`) implicitly:
+    /// `−dt·gear·bias_v` joins the joint's diagonal in ABA, as `dt·damping`
+    /// does. MuJoCo does this under `integrator="implicit"`/`"implicitfast"`,
+    /// and a stiff servo (`kv = 40` on a light leg joint) is explicitly
+    /// unstable without it. Off by default (historical bits); joint
+    /// transmissions only. CPU only: `phyz-gpu` and `phyz-diff` integrate
+    /// explicitly.
+    pub implicit_velocity: bool,
 }
 
 impl Default for Actuator {
@@ -49,7 +68,10 @@ impl Default for Actuator {
             gain: 1.0,
             bias_q: 0.0,
             bias_v: 0.0,
+            bias_0: 0.0,
             force_range: None,
+            tendon: Vec::new(),
+            implicit_velocity: false,
         }
     }
 }
@@ -74,7 +96,12 @@ impl Actuator {
 
     /// Evaluate the full affine actuator law at the joint's current state.
     pub fn force_at(&self, ctrl: f64, q: f64, v: f64) -> f64 {
-        let f = self.gear * (self.gain * self.clamp_ctrl(ctrl) + self.bias_q * q + self.bias_v * v);
+        let mut f = self.gain * self.clamp_ctrl(ctrl) + self.bias_q * q + self.bias_v * v;
+        // Skipped (not `+ 0.0`) when zero, so actuators without it keep their bits.
+        if self.bias_0 != 0.0 {
+            f += self.bias_0;
+        }
+        let f = self.gear * f;
         match self.force_range {
             Some([lo, hi]) => f.clamp(lo.min(hi), hi.max(lo)),
             None => f,
@@ -151,6 +178,83 @@ pub struct Model {
     ///
     /// Order within a pair does not matter.
     pub contact_exclude: Vec<(usize, usize)>,
+    /// Equality constraints (MuJoCo `<equality>`), enforced by the
+    /// simulator's constraint projection. Empty for a tree model.
+    pub equalities: Vec<Equality>,
+    /// Fixed tendons (MuJoCo `<tendon><fixed>`): passive spring/damper on a
+    /// linear combination of joint positions. Tendon actuators carry their
+    /// own copy of the terms in [`Actuator::tendon`].
+    pub tendons: Vec<FixedTendon>,
+}
+
+/// One equality constraint.
+///
+/// The soft-constraint time constant is MuJoCo's `solref[0]`: the simulator
+/// drives the residual toward zero over that horizon rather than in one step.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Equality {
+    /// Name, for diagnostics.
+    pub name: String,
+    /// What is held equal.
+    pub kind: EqualityKind,
+    /// Residual relaxation time constant in seconds (MuJoCo `solref[0]`,
+    /// default 0.02).
+    pub timeconst: f64,
+}
+
+/// The constraint an [`Equality`] imposes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EqualityKind {
+    /// MuJoCo `connect`: a point fixed in `body1` coincides with a point fixed
+    /// in `body2` (`None` = world). Offsets are body-frame.
+    Connect {
+        /// First body index.
+        body1: usize,
+        /// Second body index, or `None` for the world.
+        body2: Option<usize>,
+        /// Anchor in `body1`'s frame.
+        anchor1: Vec3,
+        /// The same point in `body2`'s frame (world frame if `body2` is
+        /// `None`), captured at the reference configuration.
+        anchor2: Vec3,
+    },
+    /// MuJoCo `weld`: as `Connect`, plus the relative orientation
+    /// `R₁ᵀ R₂` held at `rel_rot`.
+    Weld {
+        /// First body index.
+        body1: usize,
+        /// Second body index, or `None` for the world.
+        body2: Option<usize>,
+        /// Anchor in `body1`'s frame.
+        anchor1: Vec3,
+        /// The same point in `body2`'s frame.
+        anchor2: Vec3,
+        /// Target relative rotation `R₁ᵀ R₂` (body-to-world rotations).
+        rel_rot: phyz_math::Mat3,
+    },
+    /// MuJoCo `joint` (linear part of `polycoef`) and fixed-tendon equality:
+    /// `Σ cᵢ q[jᵢ] + offset = 0` over single-DOF joints.
+    Linear {
+        /// `(joint index, coefficient)` terms.
+        terms: Vec<(usize, f64)>,
+        /// Constant term.
+        offset: f64,
+    },
+}
+
+/// A MuJoCo fixed tendon.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FixedTendon {
+    /// Tendon name.
+    pub name: String,
+    /// `(joint index, coefficient)` terms; length `L = Σ cᵢ qᵢ`.
+    pub terms: Vec<(usize, f64)>,
+    /// Passive stiffness about [`Self::spring_length`].
+    pub stiffness: f64,
+    /// Passive damping on `L̇`.
+    pub damping: f64,
+    /// Rest length for the stiffness.
+    pub spring_length: f64,
 }
 
 impl Model {
@@ -224,6 +328,19 @@ impl Model {
             if a >= ctrl.len() {
                 break;
             }
+            if !act.tendon.is_empty() {
+                // Fixed tendon: length and speed are linear in (q, v).
+                let (mut len, mut speed) = (0.0, 0.0);
+                for &(j, c) in &act.tendon {
+                    len += c * q[self.q_offsets[j]];
+                    speed += c * v[self.v_offsets[j]];
+                }
+                let f = act.force_at(ctrl[a], len, speed);
+                for &(j, c) in &act.tendon {
+                    qfrc[self.v_offsets[j]] += c * f;
+                }
+                continue;
+            }
             let (Some(&v_idx), Some(&q_idx)) = (
                 self.v_offsets.get(act.joint_idx),
                 self.q_offsets.get(act.joint_idx),
@@ -235,6 +352,27 @@ impl Model {
             }
         }
         qfrc
+    }
+
+    /// Per-DOF implicit actuator damping `−dt·gear·bias_v`, summed over the
+    /// joint-transmission actuators with [`Actuator::implicit_velocity`], or
+    /// `None` when none opts in (so callers can skip it and keep their bits).
+    pub fn implicit_actuator_diag(&self) -> Option<Vec<f64>> {
+        let mut out: Option<Vec<f64>> = None;
+        for act in &self.actuators {
+            if !act.implicit_velocity || !act.tendon.is_empty() || act.bias_v == 0.0 {
+                continue;
+            }
+            let Some(&v) = self.v_offsets.get(act.joint_idx) else {
+                continue;
+            };
+            if self.joints[act.joint_idx].ndof() != 1 {
+                continue;
+            }
+            let d = out.get_or_insert_with(|| vec![0.0; self.nv]);
+            d[v] += (-self.dt * act.gear * act.bias_v).max(0.0);
+        }
+        out
     }
 
     /// Number of bodies.
@@ -553,6 +691,8 @@ impl ModelBuilder {
             v_offsets,
             actuators: Vec::new(),
             contact_exclude: Vec::new(),
+            equalities: Vec::new(),
+            tendons: Vec::new(),
         }
     }
 }

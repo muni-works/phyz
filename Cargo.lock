@@ -3079,6 +3079,7 @@ dependencies = [
  "phyz-collision",
  "phyz-contact",
  "phyz-diff",
+ "phyz-loop",
  "phyz-math",
  "phyz-mjcf",
  "phyz-model",

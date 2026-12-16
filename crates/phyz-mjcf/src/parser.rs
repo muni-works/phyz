@@ -58,6 +58,9 @@ struct JointElement {
     stiffness: f64,
     spring_ref: f64,
     friction_loss: f64,
+    /// MuJoCo `ref`: the qpos value of the XML pose. phyz's `q = 0` is the XML
+    /// pose, so `q_phyz = qpos − ref` everywhere a qpos value enters.
+    reference: f64,
 }
 
 /// Parsed geom element.
@@ -128,12 +131,55 @@ impl GeomElement {
 struct ActuatorElement {
     name: String,
     joint_name: String,
+    tendon_name: String,
     gear: f64,
     ctrl_range: Option<[f64; 2]>,
     force_range: Option<[f64; 2]>,
     gain: f64,
     bias_q: f64,
     bias_v: f64,
+    bias_0: f64,
+}
+
+/// A parsed `<keyframe><key>`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Keyframe {
+    /// Key name (empty if unnamed).
+    pub name: String,
+    /// MuJoCo `qpos` (free joints as `pos(3) quat(4)`, ball joints as `quat(4)`).
+    pub qpos: Option<Vec<f64>>,
+    /// MuJoCo `qvel`.
+    pub qvel: Option<Vec<f64>>,
+    /// Actuator controls.
+    pub ctrl: Option<Vec<f64>>,
+}
+
+/// A parsed `<equality>` child.
+#[derive(Debug, Clone)]
+struct EqualityElement {
+    tag: String,
+    name: String,
+    body1: String,
+    body2: String,
+    joint1: String,
+    joint2: String,
+    tendon1: String,
+    tendon2: String,
+    anchor: Vec3,
+    relpose: Option<Vec<f64>>,
+    polycoef: Vec<f64>,
+    timeconst: f64,
+    active: bool,
+}
+
+/// A parsed `<tendon><fixed>`.
+#[derive(Debug, Clone, Default)]
+struct TendonElement {
+    name: String,
+    terms: Vec<(String, f64)>,
+    stiffness: f64,
+    damping: f64,
+    spring_length: Option<f64>,
 }
 
 /// A parsed `<sensor>` entry.
@@ -153,10 +199,19 @@ pub struct MjcfLoader {
     bodies: Vec<BodyElement>,
     actuators: Vec<ActuatorElement>,
     sensors: Vec<SensorElement>,
+    keyframes: Vec<Keyframe>,
+    equalities: Vec<EqualityElement>,
+    tendons: Vec<TendonElement>,
+    excludes: Vec<(String, String)>,
+    /// Geom names named by a `<contact><pair>`.
+    pair_geoms: Vec<String>,
     meshes: Vec<MeshAsset>,
     unsupported: Vec<UnsupportedFeature>,
     gravity_vec: Vec3,
     timestep: f64,
+    /// `<option integrator="implicit|implicitfast">`: MuJoCo then integrates
+    /// actuator velocity feedback implicitly, and so does phyz.
+    implicit_integrator: bool,
     angles: AngleConfig,
     #[allow(dead_code)]
     coordinate: String,
@@ -194,10 +249,16 @@ impl MjcfLoader {
             bodies: Vec::new(),
             actuators: Vec::new(),
             sensors: Vec::new(),
+            keyframes: Vec::new(),
+            equalities: Vec::new(),
+            tendons: Vec::new(),
+            excludes: Vec::new(),
+            pair_geoms: Vec::new(),
             meshes: Vec::new(),
             unsupported: Vec::new(),
             gravity_vec: Vec3::new(0.0, 0.0, -GRAVITY),
             timestep: 0.002,
+            implicit_integrator: false,
             angles: AngleConfig::default(),
             coordinate: "local".to_string(),
             model_dir: dir.map(Path::to_path_buf),
@@ -206,6 +267,107 @@ impl MjcfLoader {
 
         loader.parse_xml(xml)?;
         Ok(loader)
+    }
+
+    /// `<keyframe>` keys, in document order.
+    pub fn keyframes(&self) -> &[Keyframe] {
+        &self.keyframes
+    }
+
+    /// The state a MuJoCo keyframe describes, in `model`'s coordinates.
+    ///
+    /// `model` must be this loader's [`MjcfLoader::build_model`]. MuJoCo's
+    /// `qpos` is converted joint by joint: a free joint's `pos quat` becomes
+    /// phyz's `[log-rotation, position]` relative to the joint's rest frame,
+    /// a ball joint's `quat` its rotation vector. Velocities are MuJoCo's
+    /// `qvel` (free joints: world linear, body angular) re-expressed in phyz's
+    /// order `[angular, body linear]`. Missing fields keep the model's default.
+    pub fn keyframe_state(&self, model: &Model, idx: usize) -> Option<phyz_model::State> {
+        let key = self.keyframes.get(idx)?;
+        let mut state = model.default_state();
+        let mut qi = 0; // index into MuJoCo qpos
+        let mut vi = 0; // index into MuJoCo qvel
+        for (j, joint) in model.joints.iter().enumerate() {
+            let qo = model.q_offsets[j];
+            let vo = model.v_offsets[j];
+            match joint.joint_type {
+                phyz_model::JointType::Free => {
+                    let r0 = joint.parent_to_joint.rot.transpose(); // joint rest → parent
+                    let p0 = joint.parent_to_joint.pos;
+                    let mut rot = Mat3::identity();
+                    if let Some(qp) = key.qpos.as_ref().filter(|qp| qp.len() >= qi + 7) {
+                        let x = Vec3::new(qp[qi], qp[qi + 1], qp[qi + 2]);
+                        let quat =
+                            Quat::new(qp[qi + 3], qp[qi + 4], qp[qi + 5], qp[qi + 6]).normalize();
+                        rot = r0.transpose() * quat.to_matrix();
+                        let w = phyz_math::quat_log(&Quat::from_matrix(&rot));
+                        let p = r0.transpose() * (x - p0);
+                        let (w, p) = (w.as_array(), p.as_array());
+                        for k in 0..3 {
+                            state.q[qo + k] = w[k];
+                            state.q[qo + 3 + k] = p[k];
+                        }
+                    }
+                    if let Some(qv) = key.qvel.as_ref().filter(|qv| qv.len() >= vi + 6) {
+                        // MuJoCo: [world linear, body angular]; phyz: [angular, body linear].
+                        let lin_world = Vec3::new(qv[vi], qv[vi + 1], qv[vi + 2]);
+                        let lin_body = ((r0 * rot).transpose() * lin_world).as_array();
+                        for k in 0..3 {
+                            state.v[vo + k] = qv[vi + 3 + k];
+                            state.v[vo + 3 + k] = lin_body[k];
+                        }
+                    }
+                    qi += 7;
+                    vi += 6;
+                }
+                phyz_model::JointType::Ball | phyz_model::JointType::Spherical => {
+                    if let Some(qp) = key.qpos.as_ref().filter(|qp| qp.len() >= qi + 4) {
+                        let quat =
+                            Quat::new(qp[qi], qp[qi + 1], qp[qi + 2], qp[qi + 3]).normalize();
+                        let w = phyz_math::quat_log(&quat).as_array();
+                        for k in 0..3 {
+                            state.q[qo + k] = w[k];
+                        }
+                    }
+                    if let Some(qv) = key.qvel.as_ref().filter(|qv| qv.len() >= vi + 3) {
+                        for k in 0..3 {
+                            state.v[vo + k] = qv[vi + k];
+                        }
+                    }
+                    qi += 4;
+                    vi += 3;
+                }
+                _ => {
+                    let n = joint.ndof();
+                    let r = self.joint_reference(&joint.name);
+                    for k in 0..n {
+                        if let Some(&x) = key.qpos.as_ref().and_then(|qp| qp.get(qi + k)) {
+                            state.q[qo + k] = x - r;
+                        }
+                        if let Some(&x) = key.qvel.as_ref().and_then(|qv| qv.get(vi + k)) {
+                            state.v[vo + k] = x;
+                        }
+                    }
+                    qi += n;
+                    vi += n;
+                }
+            }
+        }
+        if let Some(ctrl) = &key.ctrl {
+            for (k, &c) in ctrl.iter().enumerate().take(state.ctrl.len()) {
+                state.ctrl[k] = c;
+            }
+        }
+        Some(state)
+    }
+
+    /// MuJoCo `ref` of the named joint (0 if none or unknown).
+    fn joint_reference(&self, name: &str) -> f64 {
+        self.bodies
+            .iter()
+            .flat_map(|b| b.joints.iter())
+            .find(|j| j.name == name)
+            .map_or(0.0, |j| j.reference)
     }
 
     /// `<mesh>` assets, in document order.
@@ -266,6 +428,11 @@ impl MjcfLoader {
         let mut in_actuator = false;
         let mut in_sensor = false;
         let mut in_asset = false;
+        let mut in_keyframe = false;
+        let mut in_equality = false;
+        let mut in_tendon = false;
+        let mut in_fixed_tendon = false;
+        let mut in_contact = false;
         let mut body_stack: Vec<usize> = Vec::new();
         // Stack of `<default>` class names; the outermost is the root class.
         let mut default_stack: Vec<String> = Vec::new();
@@ -312,15 +479,72 @@ impl MjcfLoader {
                                  shape, so the geom is dropped",
                             );
                         }
-                        "equality" => self.note_unsupported(
+                        "keyframe" => in_keyframe = !is_empty,
+                        "key" if in_keyframe => {
+                            let a = Attrs::read(e, Default::default())?;
+                            self.keyframes.push(Keyframe {
+                                name: a.str_or("name", ""),
+                                qpos: a.floats("qpos"),
+                                qvel: a.floats("qvel"),
+                                ctrl: a.floats("ctrl"),
+                            });
+                        }
+                        "equality" => in_equality = !is_empty,
+                        "connect" | "weld" | "joint" | "tendon" if in_equality => {
+                            self.parse_equality(e, &tag)?;
+                        }
+                        "flex" | "distance" if in_equality => self.note_unsupported(
                             "equality",
-                            "equality constraints are ignored; closed kinematic loops will \
-                             behave as open chains",
+                            &format!("<{tag}> equality is not supported and is skipped"),
                         ),
-                        "tendon" => self.note_unsupported(
+                        "tendon" if !in_actuator => in_tendon = !is_empty,
+                        "fixed" if in_tendon => {
+                            let a = self.attrs_for(e, "tendon", None)?;
+                            self.tendons.push(TendonElement {
+                                name: a.str_or("name", &format!("tendon_{}", self.tendons.len())),
+                                stiffness: a.f64_or("stiffness", 0.0),
+                                damping: a.f64_or("damping", 0.0),
+                                spring_length: a
+                                    .floats("springlength")
+                                    .and_then(|v| v.first().copied()),
+                                ..Default::default()
+                            });
+                            if a.range("range").is_some() {
+                                self.note_unsupported(
+                                    "tendon",
+                                    "fixed-tendon `range` limits are not enforced",
+                                );
+                            }
+                            in_fixed_tendon = !is_empty;
+                        }
+                        "joint" if in_fixed_tendon => {
+                            let a = Attrs::read(e, Default::default())?;
+                            if let Some(t) = self.tendons.last_mut() {
+                                t.terms.push((a.str_or("joint", ""), a.f64_or("coef", 1.0)));
+                            }
+                        }
+                        "spatial" if in_tendon => self.note_unsupported(
                             "tendon",
-                            "tendons are ignored; coupled joints move independently",
+                            "spatial tendons are not supported; their actuators are skipped",
                         ),
+                        "contact" if !in_worldbody => in_contact = !is_empty,
+                        "exclude" if in_contact => {
+                            let a = Attrs::read(e, Default::default())?;
+                            self.excludes
+                                .push((a.str_or("body1", ""), a.str_or("body2", "")));
+                        }
+                        "pair" if in_contact => {
+                            let a = Attrs::read(e, Default::default())?;
+                            self.pair_geoms.push(a.str_or("geom1", ""));
+                            self.pair_geoms.push(a.str_or("geom2", ""));
+                            self.note_unsupported(
+                                "contact",
+                                "<pair>: its geoms are made collidable (worldbody planes are \
+                                 the phyz ground), but per-pair condim/friction/solref \
+                                 overrides are ignored and the geoms also collide outside \
+                                 the pair",
+                            );
+                        }
                         "body" if in_worldbody => {
                             let idx = self.parse_body(e, body_stack.last().copied())?;
                             body_stack.push(idx);
@@ -366,6 +590,11 @@ impl MjcfLoader {
                         "actuator" => in_actuator = false,
                         "sensor" => in_sensor = false,
                         "asset" => in_asset = false,
+                        "keyframe" => in_keyframe = false,
+                        "equality" => in_equality = false,
+                        "fixed" => in_fixed_tendon = false,
+                        "tendon" if in_tendon && !in_fixed_tendon => in_tendon = false,
+                        "contact" => in_contact = false,
                         _ => {}
                     }
                 }
@@ -383,14 +612,14 @@ impl MjcfLoader {
                         range[0] = range[0].to_radians();
                         range[1] = range[1].to_radians();
                     }
+                    if joint.joint_type == JointType::Hinge {
+                        joint.reference = joint.reference.to_radians();
+                        joint.spring_ref = joint.spring_ref.to_radians();
+                    }
                 }
             }
-            for act in &mut self.actuators {
-                if let Some(ref mut range) = act.ctrl_range {
-                    range[0] = range[0].to_radians();
-                    range[1] = range[1].to_radians();
-                }
-            }
+            // `ctrlrange` is never converted: MuJoCo reads it verbatim under
+            // `angle="degree"` (checked against MuJoCo 3.13).
         }
 
         Ok(())
@@ -460,6 +689,9 @@ impl MjcfLoader {
             self.gravity_vec = g;
         }
         self.timestep = a.f64_or("timestep", self.timestep);
+        if let Some(i) = a.get("integrator") {
+            self.implicit_integrator = matches!(i, "implicit" | "implicitfast");
+        }
         Ok(())
     }
 
@@ -541,6 +773,7 @@ impl MjcfLoader {
             stiffness: a.f64_or("stiffness", 0.0),
             spring_ref: a.f64_or("springref", 0.0),
             friction_loss: a.f64_or("frictionloss", 0.0),
+            reference: a.f64_or("ref", 0.0),
         });
         Ok(())
     }
@@ -638,12 +871,13 @@ impl MjcfLoader {
     fn parse_actuator(&mut self, e: &quick_xml::events::BytesStart, tag: &str) -> Result<()> {
         let a = self.attrs_for(e, tag, None)?;
         let joint_name = a.str_or("joint", "");
-        if joint_name.is_empty() {
+        let tendon_name = a.str_or("tendon", "");
+        if joint_name.is_empty() && tendon_name.is_empty() {
             self.note_unsupported(
                 tag,
-                "actuator without a `joint` target (site/tendon actuators are not supported)",
+                "actuator without a `joint` or `tendon` target (site/body transmissions are \
+                 not supported); it is kept with zero gain so control indices still line up",
             );
-            return Ok(());
         }
 
         let gear = a
@@ -654,12 +888,14 @@ impl MjcfLoader {
         let kv = a.f64_or("kv", 0.0);
 
         // MuJoCo's affine law: f = gear * (gain*ctrl + bias_q*q + bias_v*v).
+        let mut bias_0 = 0.0;
         let (gain, bias_q, bias_v) = match tag {
             "position" => (kp, -kp, -kv),
             "velocity" => (kv.max(1.0), 0.0, -kv.max(1.0)),
             "general" => {
                 let gp = a.floats("gainprm").unwrap_or_default();
                 let bp = a.floats("biasprm").unwrap_or_default();
+                bias_0 = bp.first().copied().unwrap_or(0.0);
                 if !gp.is_empty() || !bp.is_empty() {
                     (
                         gp.first().copied().unwrap_or(1.0),
@@ -675,19 +911,54 @@ impl MjcfLoader {
 
         let name = match a.get("name") {
             Some(n) => n.to_string(),
-            None => format!("{tag}_{joint_name}"),
+            None => format!("{tag}_{joint_name}{tendon_name}"),
         };
 
         self.actuators.push(ActuatorElement {
             name,
             joint_name,
+            tendon_name,
             gear,
             ctrl_range: a.range("ctrlrange"),
             force_range: a.range("forcerange"),
             gain,
             bias_q,
             bias_v,
+            bias_0,
         });
+        Ok(())
+    }
+
+    fn parse_equality(&mut self, e: &quick_xml::events::BytesStart, tag: &str) -> Result<()> {
+        let a = self.attrs_for(e, tag, None)?;
+        let timeconst = a
+            .floats("solref")
+            .and_then(|v| v.first().copied())
+            .filter(|t| *t > 0.0)
+            .unwrap_or(0.02);
+        self.equalities.push(EqualityElement {
+            tag: tag.to_string(),
+            name: a.str_or("name", &format!("{tag}_{}", self.equalities.len())),
+            body1: a.str_or("body1", ""),
+            body2: a.str_or("body2", ""),
+            joint1: a.str_or("joint1", ""),
+            joint2: a.str_or("joint2", ""),
+            tendon1: a.str_or("tendon1", ""),
+            tendon2: a.str_or("tendon2", ""),
+            anchor: a.vec3_or("anchor", Vec3::zeros()),
+            relpose: a.floats("relpose"),
+            polycoef: a
+                .floats("polycoef")
+                .unwrap_or_else(|| vec![0.0, 1.0, 0.0, 0.0, 0.0]),
+            timeconst,
+            active: a.bool("active").unwrap_or(true),
+        });
+        if a.get("site1").is_some() || a.get("site2").is_some() {
+            self.note_unsupported(
+                "equality",
+                "site-based equality endpoints are not supported; the constraint is skipped",
+            );
+        }
         Ok(())
     }
 
@@ -766,13 +1037,18 @@ impl MjcfLoader {
                     joint.name = joint_elem.name.clone();
                     joint.damping = joint_elem.damping;
                     // MuJoCo: limited="false" disables the range even if given.
+                    let r = joint_elem.reference;
                     joint.limits = match joint_elem.limited {
                         Some(false) => None,
-                        _ => joint_elem.range,
+                        _ => joint_elem.range.map(|[lo, hi]| [lo - r, hi - r]),
                     };
+                    // MuJoCo limits are implicit (soft) constraints; an explicit
+                    // penalty limit on a light joint diverges. See
+                    // `phyz_model::LimitIntegration`.
+                    joint.limit_integration = phyz_model::LimitIntegration::Implicit;
                     joint.armature = joint_elem.armature;
                     joint.stiffness = joint_elem.stiffness;
-                    joint.spring_ref = joint_elem.spring_ref;
+                    joint.spring_ref = joint_elem.spring_ref - joint_elem.reference;
                     joint.friction_loss = joint_elem.friction_loss;
 
                     let link_inertia = if joint_idx == last {
@@ -819,7 +1095,7 @@ impl MjcfLoader {
                     origin: SpatialTransform::new(geom.rot.transpose(), geom.pos),
                     geometry,
                 };
-                if geom.collides {
+                if geom.collides || self.pair_geoms.iter().any(|n| *n == geom.name) {
                     b.collisions.push(instance);
                 } else {
                     b.visuals.push(instance);
@@ -837,7 +1113,7 @@ impl MjcfLoader {
             b.material = body
                 .geoms
                 .iter()
-                .filter(|g| g.collides)
+                .filter(|g| g.collides || self.pair_geoms.contains(&g.name))
                 .filter_map(|g| g.material.clone())
                 .reduce(|a, m| ContactMaterial::combine(&a, &m));
 
@@ -851,20 +1127,167 @@ impl MjcfLoader {
                 .map(|g| g.geometry.clone());
         }
 
+        // Fixed tendons, by joint index. A term naming an unknown or
+        // multi-DOF joint is dropped (MuJoCo rejects those at compile time).
+        let tendon_terms = |t: &TendonElement| -> Vec<(usize, f64)> {
+            t.terms
+                .iter()
+                .filter_map(|(name, c)| {
+                    let j = *joint_name_map.get(name)?;
+                    (model.joints[j].ndof() == 1).then_some((j, *c))
+                })
+                .collect()
+        };
+        let tendon_by_name: HashMap<&str, Vec<(usize, f64)>> = self
+            .tendons
+            .iter()
+            .map(|t| (t.name.as_str(), tendon_terms(t)))
+            .collect();
+        let mut tendons = Vec::new();
+        for t in &self.tendons {
+            tendons.push(phyz_model::FixedTendon {
+                name: t.name.clone(),
+                terms: tendon_by_name[t.name.as_str()].clone(),
+                stiffness: t.stiffness,
+                damping: t.damping,
+                // MuJoCo's default rest length is the length at qpos0 (= 0 here).
+                spring_length: t.spring_length.unwrap_or(0.0),
+            });
+        }
+        model.tendons = tendons;
+
+        // Every actuator is kept, in order, so `ctrl[k]` is MuJoCo's `ctrl[k]`;
+        // one whose transmission phyz cannot represent gets zero gear.
         for act_elem in &self.actuators {
-            if let Some(&joint_idx) = joint_name_map.get(&act_elem.joint_name) {
-                model.actuators.push(Actuator {
-                    name: act_elem.name.clone(),
-                    joint_name: act_elem.joint_name.clone(),
-                    joint_idx,
-                    gear: act_elem.gear,
-                    ctrl_range: act_elem.ctrl_range,
-                    gain: act_elem.gain,
-                    bias_q: act_elem.bias_q,
-                    bias_v: act_elem.bias_v,
-                    force_range: act_elem.force_range,
-                });
+            let joint_idx = joint_name_map.get(&act_elem.joint_name).copied();
+            let tendon = tendon_by_name
+                .get(act_elem.tendon_name.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let supported = joint_idx.is_some() || !tendon.is_empty();
+            // `bias_q·qpos = bias_q·(q + ref)`: the ref shift is a constant.
+            let reference = if tendon.is_empty() {
+                self.joint_reference(&act_elem.joint_name)
+            } else {
+                0.0
+            };
+            model.actuators.push(Actuator {
+                name: act_elem.name.clone(),
+                joint_name: act_elem.joint_name.clone(),
+                joint_idx: joint_idx.unwrap_or(0),
+                gear: if supported { act_elem.gear } else { 0.0 },
+                ctrl_range: act_elem.ctrl_range,
+                gain: act_elem.gain,
+                bias_q: act_elem.bias_q,
+                bias_v: act_elem.bias_v,
+                bias_0: act_elem.bias_0 + act_elem.bias_q * reference,
+                force_range: act_elem.force_range,
+                tendon,
+                implicit_velocity: self.implicit_integrator,
+            });
+        }
+
+        // Contact exclusions, by body name.
+        let body_by_name = |name: &str| -> Option<usize> {
+            let i = self.bodies.iter().position(|b| b.name == name)?;
+            body_map.get(&i).map(|&m| m as usize)
+        };
+        for (a, b) in &self.excludes {
+            if let (Some(x), Some(y)) = (body_by_name(a), body_by_name(b)) {
+                model.contact_exclude.push((x, y));
             }
+        }
+
+        // Equalities. Body-frame offsets of the second endpoint are captured
+        // at the reference configuration (q = 0, MuJoCo's qpos0), as MuJoCo
+        // does.
+        let (xforms, _) = phyz_rigid::forward_kinematics(&model, &model.default_state());
+        let to_world = |b: Option<usize>, p: Vec3| -> Vec3 {
+            match b {
+                Some(b) => xforms[b].rot.transpose() * p + xforms[b].pos,
+                None => p,
+            }
+        };
+        let from_world = |b: Option<usize>, p: Vec3| -> Vec3 {
+            match b {
+                Some(b) => xforms[b].rot * (p - xforms[b].pos),
+                None => p,
+            }
+        };
+        let world_rot = |b: Option<usize>| -> Mat3 {
+            match b {
+                Some(b) => xforms[b].rot.transpose(),
+                None => Mat3::identity(),
+            }
+        };
+        for eq in self.equalities.iter().filter(|e| e.active) {
+            let kind = match eq.tag.as_str() {
+                "connect" | "weld" => {
+                    let Some(b1) = body_by_name(&eq.body1) else {
+                        continue;
+                    };
+                    let b2 = if eq.body2.is_empty() || eq.body2 == "world" {
+                        None
+                    } else {
+                        match body_by_name(&eq.body2) {
+                            Some(b) => Some(b),
+                            None => continue,
+                        }
+                    };
+                    let anchor2 = from_world(b2, to_world(Some(b1), eq.anchor));
+                    if eq.tag == "connect" {
+                        phyz_model::EqualityKind::Connect {
+                            body1: b1,
+                            body2: b2,
+                            anchor1: eq.anchor,
+                            anchor2,
+                        }
+                    } else {
+                        phyz_model::EqualityKind::Weld {
+                            body1: b1,
+                            body2: b2,
+                            anchor1: eq.anchor,
+                            anchor2,
+                            rel_rot: world_rot(Some(b1)).transpose() * world_rot(b2),
+                        }
+                    }
+                }
+                "joint" => {
+                    let Some(&j1) = joint_name_map.get(&eq.joint1) else {
+                        continue;
+                    };
+                    let c = &eq.polycoef;
+                    let mut terms = vec![(j1, 1.0)];
+                    if let Some(&j2) = joint_name_map.get(&eq.joint2) {
+                        terms.push((j2, -c.get(1).copied().unwrap_or(1.0)));
+                    }
+                    phyz_model::EqualityKind::Linear {
+                        terms,
+                        offset: -c.first().copied().unwrap_or(0.0),
+                    }
+                }
+                "tendon" => {
+                    let Some(t1) = tendon_by_name.get(eq.tendon1.as_str()) else {
+                        continue;
+                    };
+                    let c = &eq.polycoef;
+                    let mut terms = t1.clone();
+                    if let Some(t2) = tendon_by_name.get(eq.tendon2.as_str()) {
+                        let c1 = c.get(1).copied().unwrap_or(1.0);
+                        terms.extend(t2.iter().map(|&(j, k)| (j, -c1 * k)));
+                    }
+                    phyz_model::EqualityKind::Linear {
+                        terms,
+                        offset: -c.first().copied().unwrap_or(0.0),
+                    }
+                }
+                _ => continue,
+            };
+            model.equalities.push(phyz_model::Equality {
+                name: eq.name.clone(),
+                kind,
+                timeconst: eq.timeconst,
+            });
         }
 
         model
@@ -1209,8 +1632,9 @@ mod tests {
             <worldbody><body name="a"><joint type="hinge"/>
                 <geom type="sphere" size="0.1"/>
             </body></worldbody>
-            <tendon><fixed name="t"/></tendon>
-            <equality><connect body1="a" body2="a"/></equality>
+            <tendon><spatial name="t"/></tendon>
+            <equality><distance geom1="g" geom2="h"/></equality>
+            <contact><pair geom1="g" geom2="h"/></contact>
         </mujoco>
         "#;
         let loader = MjcfLoader::from_xml_str(mjcf).unwrap();
@@ -1222,6 +1646,159 @@ mod tests {
         assert!(tags.contains(&"mesh"), "{tags:?}");
         assert!(tags.contains(&"tendon"), "{tags:?}");
         assert!(tags.contains(&"equality"), "{tags:?}");
+        assert!(tags.contains(&"contact"), "{tags:?}");
+    }
+
+    const COUPLED: &str = r#"
+        <mujoco>
+            <worldbody>
+              <body name="base">
+                <body name="a"><joint name="ja" type="hinge" axis="0 1 0" range="-1 1"/>
+                  <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+                  <body name="tip" pos="0.3 0 0"><geom type="sphere" size="0.02"/></body>
+                </body>
+                <body name="b"><joint name="jb" type="hinge" axis="0 1 0"/>
+                  <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/></body>
+              </body>
+            </worldbody>
+            <equality>
+              <joint joint1="ja" joint2="jb" polycoef="0.1 2 0 0 0" solref="0.01 1"/>
+              <connect body1="tip" body2="b" anchor="0 0 0"/>
+            </equality>
+            <tendon><fixed name="split"><joint joint="ja" coef="0.5"/><joint joint="jb" coef="0.5"/></fixed></tendon>
+            <contact><exclude body1="a" body2="b"/></contact>
+            <actuator>
+              <motor joint="ja"/>
+              <general tendon="split" gainprm="3" biasprm="0 -3 0"/>
+            </actuator>
+            <keyframe><key name="home" qpos="0.25 -0.5" ctrl="1 2"/></keyframe>
+        </mujoco>
+    "#;
+
+    #[test]
+    fn equality_tendon_exclude_and_keyframe_are_built() {
+        let loader = MjcfLoader::from_xml_str(COUPLED).unwrap();
+        assert!(
+            loader.unsupported().is_empty(),
+            "{:?}",
+            loader.unsupported()
+        );
+        let model = loader.build_model();
+        let ja = model.joint_index("ja").unwrap();
+        let jb = model.joint_index("jb").unwrap();
+
+        assert_eq!(model.equalities.len(), 2);
+        match &model.equalities[0].kind {
+            phyz_model::EqualityKind::Linear { terms, offset } => {
+                assert_eq!(terms, &vec![(ja, 1.0), (jb, -2.0)]);
+                assert_eq!(*offset, -0.1);
+            }
+            k => panic!("{k:?}"),
+        }
+        assert_eq!(model.equalities[0].timeconst, 0.01);
+        match &model.equalities[1].kind {
+            phyz_model::EqualityKind::Connect { anchor2, body2, .. } => {
+                // The tip's origin, seen from b at the reference pose.
+                assert_eq!(*body2, model.body_index("b"));
+                assert!((*anchor2 - Vec3::new(0.3, 0.0, 0.0)).norm() < 1e-12);
+            }
+            k => panic!("{k:?}"),
+        }
+
+        let (a, b) = (
+            model.body_index("a").unwrap(),
+            model.body_index("b").unwrap(),
+        );
+        assert_eq!(model.contact_exclude, vec![(a, b)]);
+
+        // Both actuators kept in order; the second is a tendon transmission.
+        assert_eq!(model.actuators.len(), 2);
+        assert_eq!(model.actuators[1].tendon, vec![(ja, 0.5), (jb, 0.5)]);
+
+        let s = loader.keyframe_state(&model, 0).unwrap();
+        assert_eq!(s.q[model.q_offsets[ja]], 0.25);
+        assert_eq!(s.q[model.q_offsets[jb]], -0.5);
+        assert_eq!(s.ctrl.as_slice(), &[1.0, 2.0]);
+        // Tendon actuator: L = 0.5·0.25 + 0.5·(−0.5) = −0.125,
+        // f = 3·2 − 3·L = 6.375, split 0.5/0.5; plus the motor's 1 on ja.
+        let f = model.actuator_forces_at(&s.ctrl, &s.q, &s.v);
+        assert!((f[model.v_offsets[ja]] - (1.0 + 0.5 * 6.375)).abs() < 1e-12);
+        assert!((f[model.v_offsets[jb]] - 0.5 * 6.375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn free_joint_keyframe_round_trips_through_fk() {
+        let mjcf = r#"
+        <mujoco>
+          <worldbody><body name="torso" pos="0 0 1"><freejoint/>
+            <geom type="box" size="0.1 0.2 0.3"/></body></worldbody>
+          <keyframe><key qpos="0.5 -0.25 0.75 0.9238795 0 0.3826834 0"/></keyframe>
+        </mujoco>"#;
+        let loader = MjcfLoader::from_xml_str(mjcf).unwrap();
+        let model = loader.build_model();
+        let s = loader.keyframe_state(&model, 0).unwrap();
+        let (x, _) = phyz_rigid::forward_kinematics(&model, &s);
+        assert!(
+            (x[0].pos - Vec3::new(0.5, -0.25, 0.75)).norm() < 1e-9,
+            "{:?}",
+            x[0].pos
+        );
+        // 45° about y: body-to-world rotation is xforms.rot transposed.
+        let r = x[0].rot.transpose();
+        let expect = Quat::new(0.9238795, 0.0, 0.3826834, 0.0)
+            .normalize()
+            .to_matrix();
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((r.get(i, j) - expect.get(i, j)).abs() < 1e-6, "{r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ball_and_free_keyframes_compose_with_body_quat_like_mujoco() {
+        // MuJoCo: body world rotation = R_xml(quat attr) · R(qpos quat).
+        let mjcf = r#"
+        <mujoco>
+          <worldbody>
+            <body name="f" pos="0 0 1" quat="0.9238795 0.3826834 0 0"><freejoint/>
+              <geom type="box" size="0.1 0.2 0.3"/>
+              <body name="b" pos="0.2 0 0" quat="0.7071068 0 0 0.7071068"><joint type="ball"/>
+                <geom type="sphere" size="0.05"/></body></body>
+          </worldbody>
+          <keyframe><key qpos="0 0 1 0.9238795 0.3826834 0 0  0.9238795 0 0.3826834 0"/></keyframe>
+        </mujoco>"#;
+        let loader = MjcfLoader::from_xml_str(mjcf).unwrap();
+        let model = loader.build_model();
+        let s = loader.keyframe_state(&model, 0).unwrap();
+        let (x, _) = phyz_rigid::forward_kinematics(&model, &s);
+        let q = |w, a, b, c| Quat::new(w, a, b, c).normalize().to_matrix();
+        let rf = q(0.9238795, 0.3826834, 0.0, 0.0);
+        let expect_b = rf * q(0.7071068, 0.0, 0.0, 0.7071068) * q(0.9238795, 0.0, 0.3826834, 0.0);
+        let close = |a: Mat3, b: Mat3| {
+            (0..3).all(|i| (0..3).all(|j| (a.get(i, j) - b.get(i, j)).abs() < 1e-6))
+        };
+        let fb = model.body_index("f").unwrap();
+        let bb = model.body_index("b").unwrap();
+        assert!(
+            close(x[fb].rot.transpose(), rf),
+            "free {:?}",
+            x[fb].rot.transpose()
+        );
+        assert!(
+            close(x[bb].rot.transpose(), expect_b),
+            "ball {:?} vs {expect_b:?}",
+            x[bb].rot.transpose()
+        );
+    }
+
+    #[test]
+    fn mjcf_limits_are_implicit() {
+        let loader = MjcfLoader::from_xml_str(COUPLED).unwrap();
+        let model = loader.build_model();
+        for j in model.joints.iter().filter(|j| j.limits.is_some()) {
+            assert_eq!(j.limit_integration, phyz_model::LimitIntegration::Implicit);
+        }
     }
 
     #[test]

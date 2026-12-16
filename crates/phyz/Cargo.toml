@@ -22,6 +22,8 @@ diff = ["dep:phyz-diff"]
 phyz-math.workspace = true
 phyz-model.workspace = true
 phyz-rigid.workspace = true
+# Equality constraints (MJCF `<equality>`) in the contact step.
+phyz-loop.workspace = true
 phyz-collision = { workspace = true, optional = true }
 phyz-contact = { workspace = true, optional = true }
 phyz-diff = { workspace = true, optional = true }
