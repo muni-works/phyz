@@ -34,6 +34,7 @@ pub use gpu_batch_simulator::{DEFAULT_CONTACT_SWEEPS, GpuBatchSimulator, default
 pub use gpu_simulator::GpuSimulator;
 pub use gpu_state::GpuState;
 pub use latency_pd::{LatencyPdSpec, WorldLatency};
+pub use layout::{PairContact, ShapePair, body_contact_pairs};
 pub use pd_pipeline::{PdDof, PdPipeline};
 pub use policy_pipeline::{ObsOp, PolicySpec};
 

@@ -84,6 +84,17 @@ pub struct GpuBatchSimulator {
     // Buffers (kept alive)
     _sim_params_buffer: wgpu::Buffer,
     bodies_buffer: wgpu::Buffer,
+
+    /// Body-body shape pairs ([`Self::enable_body_contact`]).
+    body_pairs: Vec<crate::layout::ShapePair>,
+    /// Last per-body contact configuration, replayed by `enable_body_contact`.
+    #[allow(clippy::type_complexity)]
+    last_contact: Option<(
+        crate::contact_pipeline::GroundContactParams,
+        Vec<crate::contact_pipeline::BodyContactGains>,
+        Vec<crate::contact_pipeline::BodyPlane>,
+        Option<phyz_model::Heightfield>,
+    )>,
 }
 
 impl GpuBatchSimulator {
@@ -308,6 +319,8 @@ impl GpuBatchSimulator {
             aba_bind_group,
             integrate_bind_group,
             contact_pipeline: None,
+            body_pairs: Vec::new(),
+            last_contact: None,
             pd_pipeline: None,
             _sim_params_buffer: sim_params_buffer,
             bodies_buffer,
@@ -409,12 +422,7 @@ impl GpuBatchSimulator {
         planes: &[crate::contact_pipeline::BodyPlane],
         heightfield: Option<&phyz_model::Heightfield>,
     ) -> Result<usize, String> {
-        let pipeline = ContactPipeline::with_body_gains(
-            &self.device,
-            &self.queue,
-            &self.model,
-            &self.state,
-            &self.bodies_buffer,
+        self.build_contact(
             crate::contact_pipeline::GroundContactParams {
                 ground_height,
                 stiffness: 0.0,
@@ -422,13 +430,10 @@ impl GpuBatchSimulator {
                 friction,
                 ..Default::default()
             },
-            Some(gains),
+            gains,
             planes,
             heightfield,
-        )?;
-        let collidable = pipeline.collidable_bodies();
-        self.contact_pipeline = Some(pipeline);
-        Ok(collidable)
+        )
     }
 
     /// Enable contact as a **velocity-level convex impulse solve** — the same
@@ -458,12 +463,7 @@ impl GpuBatchSimulator {
         heightfield: Option<&phyz_model::Heightfield>,
     ) -> Result<usize, String> {
         let dt = self.model.dt;
-        let pipeline = ContactPipeline::with_body_gains(
-            &self.device,
-            &self.queue,
-            &self.model,
-            &self.state,
-            &self.bodies_buffer,
+        self.build_contact(
             crate::contact_pipeline::GroundContactParams {
                 ground_height,
                 friction,
@@ -475,13 +475,69 @@ impl GpuBatchSimulator {
                 ),
                 ..Default::default()
             },
+            gains,
+            planes,
+            heightfield,
+        )
+    }
+
+    fn build_contact(
+        &mut self,
+        contact: crate::contact_pipeline::GroundContactParams,
+        gains: &[crate::contact_pipeline::BodyContactGains],
+        planes: &[crate::contact_pipeline::BodyPlane],
+        heightfield: Option<&phyz_model::Heightfield>,
+    ) -> Result<usize, String> {
+        let pipeline = ContactPipeline::with_pairs(
+            &self.device,
+            &self.queue,
+            &self.model,
+            &self.state,
+            &self.bodies_buffer,
+            contact,
             Some(gains),
             planes,
+            &self.body_pairs,
             heightfield,
         )?;
         let collidable = pipeline.collidable_bodies();
         self.contact_pipeline = Some(pipeline);
+        self.last_contact = Some((
+            contact,
+            gains.to_vec(),
+            planes.to_vec(),
+            heightfield.cloned(),
+        ));
         Ok(collidable)
+    }
+
+    /// Turn on body-body contact over `pairs` (normally
+    /// [`crate::layout::body_contact_pairs`] for full self-collision). Same
+    /// contract as the CUDA simulator's `enable_body_contact`: rides on the
+    /// per-body contact surface enabled by `enable_contact_terrain` /
+    /// `enable_contact_impulse` (rebuilt here if already enabled), and an
+    /// empty slice turns it off. Not available on the legacy global-gain
+    /// `enable_ground_contact`.
+    pub fn enable_body_contact(
+        &mut self,
+        pairs: &[crate::layout::ShapePair],
+    ) -> Result<(), String> {
+        self.body_pairs = pairs.to_vec();
+        if let Some((contact, gains, planes, hf)) = self.last_contact.clone() {
+            self.build_contact(contact, &gains, &planes, hf.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Per-pair body-body contact readback, `[world][pair]`.
+    pub fn readback_pair_contacts(&self) -> Result<Vec<Vec<crate::layout::PairContact>>, String> {
+        let data = pollster::block_on(self.state.download_contact_states())?;
+        Ok(crate::layout::unpack_pair_contacts(
+            &data,
+            self.state.nworld,
+            self.state.nbodies,
+            self.body_pairs.len(),
+        ))
     }
 
     /// Replace the contact terrain in place — a buffer write, no pipeline

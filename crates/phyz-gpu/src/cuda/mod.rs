@@ -37,8 +37,8 @@ use crate::contact_pipeline::{
 };
 use crate::gpu_batch_simulator::default_contact_sweeps;
 use crate::layout::{
-    self, CONTACT_STATE_STRIDE, check_pd_dofs, pack_bodies, pack_pd_dofs, pack_rows, pack_states,
-    unpack_contacts, unpack_states,
+    self, CONTACT_STATE_STRIDE, PairContact, check_pd_dofs, pack_bodies, pack_pd_dofs, pack_rows,
+    pack_states, unpack_contacts, unpack_pair_contacts, unpack_states,
 };
 use crate::pd_pipeline::PdDof;
 use crate::policy_pipeline::{
@@ -751,7 +751,22 @@ pub struct BatchSim<B: KernelBackend> {
     /// Per-world FK/manifold cache for the fissioned path,
     /// `[FK_CACHE_FLOATS][nworld]`.
     fk_cache: Option<B::Buffer>,
+    /// Body-body shape pairs the contact pass walks
+    /// ([`BatchSim::enable_body_contact`]).
+    body_pairs: Vec<layout::ShapePair>,
+    /// Capacity of the `contact_state` pair tail.
+    max_pairs: usize,
+    /// The last `enable_contact` inputs, so body-body contact can be
+    /// switched on after (or before) the surface is chosen.
+    last_contact: Option<LastContact>,
 }
+
+type LastContact = (
+    GroundContactParams,
+    Option<Vec<BodyContactGains>>,
+    Vec<BodyPlane>,
+    Option<Heightfield>,
+);
 
 /// How an impulse-mode step reaches the device.
 ///
@@ -882,7 +897,14 @@ impl<B: KernelBackend> BatchSim<B> {
         let ctrl = backend.alloc((nworld * model.nv).max(1))?;
         let qdd = backend.alloc((nworld * model.nv).max(1))?;
         let ext_forces = backend.alloc((nworld * nb * 6).max(1))?;
-        let contact_state = backend.alloc((nworld * nb * CONTACT_STATE_STRIDE).max(1))?;
+        // Per-body blocks, then a tail of per-pair blocks sized for every pair
+        // the model allows, so enabling body-body contact never moves the
+        // buffer (its address is graph-stable; see `state_addrs`).
+        let max_pairs = layout::body_contact_pairs(&model).len();
+        let contact_state = backend.alloc(
+            (nworld * nb * CONTACT_STATE_STRIDE + nworld * max_pairs * layout::PAIR_STATE_STRIDE)
+                .max(1),
+        )?;
         let mut sweep_stats = backend.alloc((2 * nworld).max(1))?;
         backend.upload(&mut sweep_stats, &vec![0.0f32; (2 * nworld).max(1)])?;
         let lat_ph = [
@@ -920,6 +942,9 @@ impl<B: KernelBackend> BatchSim<B> {
             step_mode: default_step_mode(),
             aba_cache: None,
             fk_cache: None,
+            body_pairs: Vec::new(),
+            max_pairs,
+            last_contact: None,
             graphs_enabled: !matches!(
                 std::env::var("PHYZ_CUDA_GRAPHS").as_deref(),
                 Ok("0") | Ok("off") | Ok("false")
@@ -1396,13 +1421,32 @@ impl<B: KernelBackend> BatchSim<B> {
         planes: &[BodyPlane],
         heightfield: Option<&Heightfield>,
     ) -> Result<usize, String> {
-        let (geom_data, collidable) =
-            pack_contact_geometry(&self.model, &contact, gains, planes, heightfield)?;
+        let (geom_data, collidable) = pack_contact_geometry(
+            &self.model,
+            &contact,
+            gains,
+            planes,
+            &self.body_pairs,
+            heightfield,
+        )?;
         let mut geometry = self.backend.alloc(geom_data.len().max(1))?;
         census::upload();
         self.backend.upload(&mut geometry, &geom_data)?;
 
-        let params = ContactParams::pack(&self.model, self.nworld, &contact, planes, heightfield);
+        let params = ContactParams::pack(
+            &self.model,
+            self.nworld,
+            &contact,
+            planes,
+            &self.body_pairs,
+            heightfield,
+        );
+        self.last_contact = Some((
+            contact,
+            gains.map(<[_]>::to_vec),
+            planes.to_vec(),
+            heightfield.cloned(),
+        ));
         let mut params_buf = self.backend.alloc(params.as_f32s().len())?;
         census::upload();
         self.backend.upload(&mut params_buf, params.as_f32s())?;
@@ -1431,6 +1475,58 @@ impl<B: KernelBackend> BatchSim<B> {
         // different pass count (penalty vs impulse).
         self.invalidate_graph();
         Ok(collidable)
+    }
+
+    /// Turn on body-body contact over `pairs` — normally
+    /// [`layout::body_contact_pairs`] for full self-collision, or a subset of
+    /// it. Rides on whichever contact surface was enabled (penalty or impulse,
+    /// ground / terrain / planes) and needs one: call it after
+    /// `enable_*contact*`, or before, and it applies at the next enable.
+    /// An empty slice turns body-body contact off.
+    ///
+    /// The broad phase is the pair table itself plus a bounding-sphere cull
+    /// per pair per sweep; the narrow phase is SAT over support functions with
+    /// up to [`layout::MAX_PAIR_PTS`] points per pair. See
+    /// `docs/gpu-humanoid-bench.md` for its tolerances against the CPU.
+    pub fn enable_body_contact(&mut self, pairs: &[layout::ShapePair]) -> Result<(), String> {
+        if pairs.len() > self.max_pairs {
+            return Err(format!(
+                "{} shape pairs but this model allows at most {}",
+                pairs.len(),
+                self.max_pairs
+            ));
+        }
+        self.body_pairs = pairs.to_vec();
+        if let Some((contact, gains, planes, hf)) = self.last_contact.clone() {
+            // Re-pack, keeping any per-world terrain/friction the caller set.
+            let world_hf = self.contact.as_ref().and_then(|c| c.world_hf.clone());
+            let world_fric = self.contact.as_ref().and_then(|c| c.world_fric.clone());
+            self.enable_contact(contact, gains.as_deref(), &planes, hf.as_ref())?;
+            if world_hf.is_some() || world_fric.is_some() {
+                return Err(
+                    "enable_body_contact after per-world terrain/friction: call it before \
+                     set_world_heightfields / set_world_friction"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Per-pair body-body contact readback, `[world][pair]`: the number of
+    /// points (0 = no contact), the deepest depth, the normal A -> B and the
+    /// first point (world), and the total normal force over the pair.
+    pub fn readback_pair_contacts(&self) -> Result<Vec<Vec<PairContact>>, String> {
+        census::sync();
+        self.backend.synchronize()?;
+        census::download();
+        let data = self.backend.download(&self.contact_state)?;
+        Ok(unpack_pair_contacts(
+            &data,
+            self.nworld,
+            self.model.nbodies(),
+            self.body_pairs.len(),
+        ))
     }
 
     /// Replace the contact terrain in place. Same contract as
