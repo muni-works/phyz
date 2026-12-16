@@ -17,12 +17,19 @@ It builds three abi3 wheels plus an sdist and tests each wheel on Python 3.10:
 | Linux x86-64 | `phyz-X-cp39-abi3-manylinux_2_28_x86_64.whl` |
 | Linux aarch64 | `phyz-X-cp39-abi3-manylinux_2_28_aarch64.whl` |
 
+The macOS arm64 wheel is not built in CI: GitHub does not assign this org a
+macOS runner. Build it on a Mac before uploading:
+
+```bash
+cd crates/phyz-py && maturin build --release -o ../../dist/macos
+```
+
 ## 2. Upload (the one command)
 
 Download the run's artifacts into `dist/`, then:
 
 ```bash
-gh run download <run-id> -R muni-works/phyz -D dist --pattern 'wheel-*' && uvx twine upload dist/*/*
+gh run download <run-id> -R muni-works/phyz -D dist --pattern 'wheel-*' && uvx twine upload dist/*/*  # includes dist/macos from step 1
 ```
 
 `twine` reads the token from `TWINE_PASSWORD`, with `TWINE_USERNAME=__token__`.
