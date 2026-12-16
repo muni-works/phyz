@@ -36,6 +36,22 @@ cargo add phyz-lbm        # lattice Boltzmann fluids
 # ...and so on, see the crate table below
 ```
 
+### Python
+
+```bash
+pip install phyz-0.4.1-cp39-abi3-*.whl   # from the `wheels` workflow; not on PyPI yet
+```
+
+Load MJCF/URDF, step with contact, run batched Gymnasium envs, and take exact
+gradients through contact as NumPy arrays. Start with the
+[ten-minute quickstart](docs/python-quickstart.md). The API table is in
+[`crates/phyz-py`](crates/phyz-py/README.md).
+
+Coming from another simulator? Read
+[Coming from MuJoCo](docs/coming-from-mujoco.md) or
+[Coming from Isaac Lab](docs/coming-from-isaac-lab.md). Both say plainly what
+is missing.
+
 ## Quick start
 
 ```rust
@@ -98,10 +114,20 @@ The word "analytical" is easy to over-claim, so here is the honest breakdown.
 
 | API | What it differentiates | Method | Exact? |
 | --- | --- | --- | --- |
-| `phyz_diff::rollout::adjoint_rollout_gradient` (`phyz::diff::…`) | whole rollout w.r.t. inertia params and contact-mesh vertices | reverse-mode adjoint, dual numbers within each step | **yes** |
+| `phyz_diff::convex_adjoint_gradient` (`phyz::diff::…`; Python `phyz.rollout_gradient`) | whole rollout **through the convex contact solve `Simulator::step_with_contacts` runs**, w.r.t. `q0`, `v0`, every step's `ctrl`, inertia params, friction, restitution | reverse-mode adjoint, implicit function theorem at each solve | **yes**, or a loud `ConvexAdjointError` (unconverged solve, singular KKT); never a silent approximation |
+| `phyz_diff::convex_adjoint_gradient_with` | as above, terminal objective plus a running cost `Σ c_k(q_k, v_k)` | same pass | **yes** |
+| `phyz_diff::rollout::adjoint_rollout_gradient` (`phyz::diff::…`) | whole rollout w.r.t. inertia params and contact-mesh vertices (penalty contact, not the convex solver) | reverse-mode adjoint, dual numbers within each step | **yes** |
 | `phyz_diff::symbolic::symbolic_step_jacobians` | one step w.r.t. `(q, v, ctrl)` | symbolic differentiation | **yes** |
 | `phyz_diff::semi_implicit_step_jacobians` | one step w.r.t. `(q, v, ctrl)` | chain rule through the integrator, **finite differences on ABA** | no |
 | `phyz_diff::finite_diff_jacobians` | one step w.r.t. `(q, v, ctrl)` | central differences over the whole step | no |
+
+`convex_adjoint_gradient` is the one to reach for: it differentiates the same
+contact model the simulator integrates. Its forward pass
+(`convex_rollout_objective`) runs the same contact step as
+`Simulator::step_with_contacts`. The Python tests check that both reach the
+same final state to 1e-12. Known limit: on contact-rich rollouts longer than ~20–40 steps the
+per-step solve sometimes fails to converge tightly enough, and the adjoint
+refuses rather than guess.
 
 `phyz_diff::analytical_step_jacobians` was a misnomer — it is finite-difference
 based. It is now deprecated in favour of `semi_implicit_step_jacobians`.
@@ -123,6 +149,12 @@ opt-in.
 | [`phyz-loop`](crates/phyz-loop) | Kinematic loops: closure constraints and Proximal-ADMM constrained forward dynamics |
 | [`phyz-mjcf`](crates/phyz-mjcf) | MuJoCo MJCF model loading |
 | [`phyz-urdf`](crates/phyz-urdf) | URDF (ROS) robot description import |
+| [`phyz-usd`](crates/phyz-usd) | OpenUSD (UsdPhysics) import: `.usda`/`.usdc`/`.usdz`, Isaac Lab and Newton layouts |
+| [`phyz-env`](crates/phyz-env) | Batched RL environments (Gymnasium-style vector API) in Rust |
+| [`phyz-camera`](crates/phyz-camera) | Headless RGBD camera rendering (wgpu) |
+| [`phyz-validate`](crates/phyz-validate) | Closed-form physics benchmarks for every solver (unpublished) |
+| [`phyz-bench`](crates/phyz-bench) | Benchmark harness, cross-library comparison (unpublished) |
+| [`phyz-py`](crates/phyz-py) | Python bindings (`pip install phyz`): loading, stepping, batched Gymnasium envs, contact gradients |
 | [`phyz-gpu`](crates/phyz-gpu) | wgpu compute: batched simulation of many independent worlds |
 | [`phyz-compile`](crates/phyz-compile) | Physics IR → WGSL compute shaders, with kernel fusion |
 | [`phyz-particle`](crates/phyz-particle) | MPM solver, SPH fluids, granular media |
@@ -145,11 +177,11 @@ opt-in.
 Not published: `phyz-wasm` (browser demo bindings), `phyz-home` (the site
 backend), and `phyz-quantum` (Hamiltonian lattice gauge theory — it depends on
 the unpublished `tang-mesh`). `phyz-py` (Python bindings) lives outside the
-workspace.
+workspace and ships as wheels, not a crate (`crates/phyz-py/RELEASING.md`).
 
 Every workspace crate shares one version (`workspace.package.version`), so
-`phyz` and the crates it re-exports never disagree. `phyz-py`, which lives
-outside the workspace, versions independently.
+`phyz` and the crates it re-exports never disagree. `phyz-py` sits outside the
+workspace but carries the same version number.
 
 ## Examples
 
