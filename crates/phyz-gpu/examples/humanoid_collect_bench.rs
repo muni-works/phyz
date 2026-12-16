@@ -18,7 +18,6 @@
 //! DEC=10, ROLLOUTS=5
 
 #[path = "../../phyz/tests/support/k1.rs"]
-#[allow(dead_code)]
 mod k1;
 
 use phyz_gpu::contact_pipeline::BodyContactGains;

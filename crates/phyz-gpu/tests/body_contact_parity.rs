@@ -16,7 +16,6 @@
 //! text NVRTC compiles is what is checked.
 
 #[path = "../../phyz/tests/support/k1.rs"]
-#[allow(dead_code)]
 mod k1;
 
 #[cfg(feature = "cuda-host")]
@@ -270,6 +269,10 @@ fn capsule_humanoid_self_contact_matches_cpu() {
     let model = phyz_mjcf::MjcfLoader::from_file(path)
         .unwrap()
         .build_model();
+    if backends(&model, 1).is_empty() {
+        eprintln!("no device backend; skipping");
+        return;
+    }
     let t = run("humanoid", model, 256, 1.6);
     assert!(
         t.gated >= 20,
