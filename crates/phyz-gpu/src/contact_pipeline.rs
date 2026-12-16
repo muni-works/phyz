@@ -62,7 +62,9 @@ pub(crate) struct ContactParams {
     pub(crate) solimp_width: f32,
     pub(crate) solimp_mid: f32,
     pub(crate) solimp_power: f32,
-    pub(crate) _pad0: f32,
+    /// Body-body shape pairs (0 = off). Their records follow the plane
+    /// records in the geometry buffer; see [`crate::layout::PAIR_STRIDE`].
+    pub(crate) npairs: u32,
 }
 
 impl ContactParams {
@@ -72,6 +74,7 @@ impl ContactParams {
         nworld: usize,
         contact: &GroundContactParams,
         planes: &[BodyPlane],
+        pairs: &[crate::layout::ShapePair],
         heightfield: Option<&Heightfield>,
     ) -> Self {
         Self {
@@ -104,7 +107,7 @@ impl ContactParams {
             solimp_width: contact.solimp_width as f32,
             solimp_mid: contact.solimp_midpoint as f32,
             solimp_power: contact.solimp_power as f32,
-            _pad0: 0.0,
+            npairs: pairs.len() as u32,
         }
     }
 
@@ -581,10 +584,46 @@ impl ContactPipeline {
         planes: &[BodyPlane],
         heightfield: Option<&Heightfield>,
     ) -> Result<Self, String> {
+        Self::with_pairs(
+            device,
+            queue,
+            model,
+            state,
+            bodies_buffer,
+            contact,
+            body_gains,
+            planes,
+            &[],
+            heightfield,
+        )
+    }
+
+    /// [`Self::with_body_gains`] plus body-body shape pairs
+    /// ([`crate::layout::body_contact_pairs`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_pairs(
+        device: &Arc<wgpu::Device>,
+        queue: &Arc<wgpu::Queue>,
+        model: &Model,
+        state: &GpuState,
+        bodies_buffer: &wgpu::Buffer,
+        contact: GroundContactParams,
+        body_gains: Option<&[BodyContactGains]>,
+        planes: &[BodyPlane],
+        pairs: &[crate::layout::ShapePair],
+        heightfield: Option<&Heightfield>,
+    ) -> Result<Self, String> {
+        if pairs.len() > state.max_pairs {
+            return Err(format!(
+                "{} shape pairs but the contact state was sized for {}",
+                pairs.len(),
+                state.max_pairs
+            ));
+        }
         let nworld = state.nworld;
         let (geom_data, collidable_bodies) =
-            pack_contact_geometry(model, &contact, body_gains, planes, heightfield)?;
-        let params = ContactParams::pack(model, nworld, &contact, planes, heightfield);
+            pack_contact_geometry(model, &contact, body_gains, planes, pairs, heightfield)?;
+        let params = ContactParams::pack(model, nworld, &contact, planes, pairs, heightfield);
 
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("contact_params"),
@@ -780,6 +819,7 @@ pub(crate) fn pack_contact_geometry(
     contact: &GroundContactParams,
     body_gains: Option<&[BodyContactGains]>,
     planes: &[BodyPlane],
+    pairs: &[crate::layout::ShapePair],
     heightfield: Option<&Heightfield>,
 ) -> Result<(Vec<f32>, usize), String> {
     if let Some(hf) = heightfield {
@@ -842,6 +882,18 @@ pub(crate) fn pack_contact_geometry(
         }
         geom_data[b + 16] = f32::from_bits(p.exclude_mask());
     }
+    // Body-body pair records, after the planes.
+    let ninst = crate::layout::geometry_instance_count(model);
+    for p in pairs {
+        if p.a >= ninst
+            || p.b >= ninst
+            || p.body_a >= model.nbodies()
+            || p.body_b >= model.nbodies()
+        {
+            return Err(format!("shape pair {p:?} out of range"));
+        }
+    }
+    geom_data.extend(crate::layout::pack_pairs(model, pairs));
     Ok((geom_data, collidable))
 }
 

@@ -336,6 +336,157 @@ pub fn geometry_ranges(model: &Model) -> Vec<(usize, usize)> {
     out
 }
 
+/// Floats per shape-pair record in the geometry buffer (after the plane
+/// records). `PAIR_STRIDE` in the kernels.
+///
+/// ```text
+/// [0] instance index of shape A (bitcast u32)
+/// [1] instance index of shape B (bitcast u32)
+/// [2] body of A (bitcast u32)   [3] body of B (bitcast u32)
+/// [4] bounding radius of A about its instance origin, metres
+/// [5] bounding radius of B
+/// [6..8] reserved
+/// ```
+pub const PAIR_STRIDE: usize = 8;
+
+/// Contact points kept per shape pair (`MAX_PAIR_PTS` in the kernels).
+pub const MAX_PAIR_PTS: usize = 4;
+
+/// Floats per pair per world in the `contact_state` tail: `MAX_PAIR_PTS`
+/// warm-start impulse vec3s, then a readback block
+/// `[n_points, depth (deepest), normal A->B world xyz, point world xyz,
+/// normal impulse sum / dt]`.
+pub const PAIR_STATE_STRIDE: usize = MAX_PAIR_PTS * 3 + 9;
+
+/// Offset of the readback block inside a pair's tail record.
+pub const PAIR_RB_OFF: usize = MAX_PAIR_PTS * 3;
+
+/// One candidate shape pair for body-body contact: collision instances `a`
+/// and `b` (indices into the instance-ordered geometry table) on bodies
+/// `body_a` and `body_b`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapePair {
+    /// Instance index of shape A.
+    pub a: usize,
+    /// Instance index of shape B.
+    pub b: usize,
+    /// Body carrying A.
+    pub body_a: usize,
+    /// Body carrying B.
+    pub body_b: usize,
+}
+
+/// One shape pair's body-body contact as the device left it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PairContact {
+    /// Contact points used (0 = not in contact).
+    pub points: usize,
+    /// Deepest penetration, metres (negative = inside the margin band).
+    pub depth: f64,
+    /// Unit contact normal, world, pointing from shape A toward shape B.
+    pub normal: Vec3,
+    /// First contact point, world.
+    pub point: Vec3,
+    /// Total normal force over the pair's points, newtons.
+    pub normal_force: f64,
+}
+
+/// Unpack the pair tail of a downloaded `contact_state` buffer.
+pub fn unpack_pair_contacts(
+    data: &[f32],
+    nworld: usize,
+    nbodies: usize,
+    npairs: usize,
+) -> Vec<Vec<PairContact>> {
+    let tail = nworld * nbodies * CONTACT_STATE_STRIDE;
+    (0..nworld)
+        .map(|w| {
+            (0..npairs)
+                .map(|p| {
+                    let r = &data[tail + (w * npairs + p) * PAIR_STATE_STRIDE + PAIR_RB_OFF..];
+                    PairContact {
+                        points: r[0] as usize,
+                        depth: r[1] as f64,
+                        normal: Vec3::new(r[2] as f64, r[3] as f64, r[4] as f64),
+                        point: Vec3::new(r[5] as f64, r[6] as f64, r[7] as f64),
+                        normal_force: r[8] as f64,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Bounding radius of a collision shape about its instance origin.
+fn bound_radius(g: &Geometry) -> f64 {
+    match g {
+        Geometry::Sphere { radius } => *radius,
+        Geometry::Box { half_extents } => half_extents.norm(),
+        Geometry::Capsule { radius, length } => radius + 0.5 * length,
+        Geometry::Cylinder { radius, height } => (radius * radius + 0.25 * height * height).sqrt(),
+        Geometry::Mesh { vertices, .. } => vertices.iter().map(|v| v.norm()).fold(0.0, f64::max),
+        Geometry::Plane { .. } => 0.0,
+    }
+}
+
+/// The static broad phase for body-body contact: every pair of collidable
+/// shapes on bodies that [`Model::may_collide`] allows (never the same body,
+/// never parent/child, never a weld group, never `contact_exclude`).
+///
+/// This is a precomputed pair *table*, not a spatial structure: with one
+/// thread per world and a few dozen shapes, the device walks the table and
+/// culls each pair by bounding sphere every step. That is the right shape for
+/// a humanoid's self-collision and a handful of props; it is not a broad phase
+/// for a pile of thousands of objects.
+pub fn body_contact_pairs(model: &Model) -> Vec<ShapePair> {
+    let welds = model.weld_groups();
+    let ranges = geometry_ranges(model);
+    let mut shapes = Vec::new();
+    for (b, body) in model.bodies.iter().enumerate() {
+        for (n, (g, _)) in body_instances(body).iter().enumerate() {
+            if gpu_geom_type(Some(g)) != 0 {
+                shapes.push((ranges[b].0 + n, b));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..shapes.len() {
+        for j in i + 1..shapes.len() {
+            let ((a, ba), (bb_i, bb)) = (shapes[i], shapes[j]);
+            if ba != bb && model.may_collide(ba, bb, &welds) {
+                out.push(ShapePair {
+                    a,
+                    b: bb_i,
+                    body_a: ba,
+                    body_b: bb,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Pack pair records (see [`PAIR_STRIDE`]).
+pub fn pack_pairs(model: &Model, pairs: &[ShapePair]) -> Vec<f32> {
+    let mut inst = Vec::new();
+    for body in &model.bodies {
+        for (g, _) in body_instances(body) {
+            inst.push(bound_radius(&g));
+        }
+    }
+    let mut out = vec![0.0f32; pairs.len() * PAIR_STRIDE];
+    for (k, p) in pairs.iter().enumerate() {
+        let r = &mut out[k * PAIR_STRIDE..(k + 1) * PAIR_STRIDE];
+        r[0] = f32::from_bits(p.a as u32);
+        r[1] = f32::from_bits(p.b as u32);
+        r[2] = f32::from_bits(p.body_a as u32);
+        r[3] = f32::from_bits(p.body_b as u32);
+        r[4] = inst[p.a] as f32;
+        r[5] = inst[p.b] as f32;
+    }
+    out
+}
+
 /// Total collision instances across the model — the geometry table's length.
 pub fn geometry_instance_count(model: &Model) -> usize {
     model.bodies.iter().map(|b| body_instances(b).len()).sum()

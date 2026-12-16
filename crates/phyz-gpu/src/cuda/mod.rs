@@ -37,8 +37,8 @@ use crate::contact_pipeline::{
 };
 use crate::gpu_batch_simulator::default_contact_sweeps;
 use crate::layout::{
-    self, CONTACT_STATE_STRIDE, check_pd_dofs, pack_bodies, pack_pd_dofs, pack_rows, pack_states,
-    unpack_contacts, unpack_states,
+    self, CONTACT_STATE_STRIDE, PairContact, check_pd_dofs, pack_bodies, pack_pd_dofs, pack_rows,
+    pack_states, unpack_contacts, unpack_pair_contacts, unpack_states,
 };
 use crate::pd_pipeline::PdDof;
 use crate::policy_pipeline::{
@@ -232,6 +232,23 @@ pub struct ObsArgs {
     /// Per-world constants per world (the `wconst` row width); 0 when the
     /// spec reads none.
     pub n_wc: u32,
+}
+
+/// Scalar arguments of the locomotion task pass (`crate::loco`).
+#[derive(Debug, Clone, Copy)]
+pub struct LocoArgs {
+    /// Worlds.
+    pub nworld: u32,
+    /// Position width.
+    pub nq: u32,
+    /// Velocity width.
+    pub nv: u32,
+    /// Bodies per world.
+    pub nbodies: u32,
+    /// Body-body pairs in the contact-state tail.
+    pub npairs: u32,
+    /// 0 = control step, 1 = close the rollout.
+    pub mode: u32,
 }
 
 /// Scalar arguments of the policy pass.
@@ -543,6 +560,21 @@ pub trait KernelBackend {
         obs: &mut Self::Buffer,
     ) -> Result<(), String>;
 
+    /// Locomotion task pass: `nworld` threads — close the previous step
+    /// (reward, done, reset), observe, policy, PD targets. See `crate::loco`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_loco(
+        &self,
+        args: LocoArgs,
+        task: &Self::Buffer,
+        q: &mut Self::Buffer,
+        v: &mut Self::Buffer,
+        wstate: &mut Self::Buffer,
+        rollout: &mut Self::Buffer,
+        targets: &mut Self::Buffer,
+        contact_state: &mut Self::Buffer,
+    ) -> Result<(), String>;
+
     /// Policy pass: `nworld` threads — MLP, Gaussian sample, PD targets.
     #[allow(clippy::too_many_arguments)]
     fn launch_policy(
@@ -751,7 +783,31 @@ pub struct BatchSim<B: KernelBackend> {
     /// Per-world FK/manifold cache for the fissioned path,
     /// `[FK_CACHE_FLOATS][nworld]`.
     fk_cache: Option<B::Buffer>,
+    /// Body-body shape pairs the contact pass walks
+    /// ([`BatchSim::enable_body_contact`]).
+    body_pairs: Vec<layout::ShapePair>,
+    /// Capacity of the `contact_state` pair tail.
+    max_pairs: usize,
+    /// The last `enable_contact` inputs, so body-body contact can be
+    /// switched on after (or before) the surface is chosen.
+    last_contact: Option<LastContact>,
+    /// The device-resident locomotion task ([`BatchSim::enable_loco`]).
+    loco: Option<LocoPass<B>>,
 }
+
+struct LocoPass<B: KernelBackend> {
+    spec: crate::loco::LocoSpec,
+    task: B::Buffer,
+    wstate: B::Buffer,
+    rollout: B::Buffer,
+}
+
+type LastContact = (
+    GroundContactParams,
+    Option<Vec<BodyContactGains>>,
+    Vec<BodyPlane>,
+    Option<Heightfield>,
+);
 
 /// How an impulse-mode step reaches the device.
 ///
@@ -882,7 +938,14 @@ impl<B: KernelBackend> BatchSim<B> {
         let ctrl = backend.alloc((nworld * model.nv).max(1))?;
         let qdd = backend.alloc((nworld * model.nv).max(1))?;
         let ext_forces = backend.alloc((nworld * nb * 6).max(1))?;
-        let contact_state = backend.alloc((nworld * nb * CONTACT_STATE_STRIDE).max(1))?;
+        // Per-body blocks, then a tail of per-pair blocks sized for every pair
+        // the model allows, so enabling body-body contact never moves the
+        // buffer (its address is graph-stable; see `state_addrs`).
+        let max_pairs = layout::body_contact_pairs(&model).len();
+        let contact_state = backend.alloc(
+            (nworld * nb * CONTACT_STATE_STRIDE + nworld * max_pairs * layout::PAIR_STATE_STRIDE)
+                .max(1),
+        )?;
         let mut sweep_stats = backend.alloc((2 * nworld).max(1))?;
         backend.upload(&mut sweep_stats, &vec![0.0f32; (2 * nworld).max(1)])?;
         let lat_ph = [
@@ -920,6 +983,10 @@ impl<B: KernelBackend> BatchSim<B> {
             step_mode: default_step_mode(),
             aba_cache: None,
             fk_cache: None,
+            body_pairs: Vec::new(),
+            max_pairs,
+            last_contact: None,
+            loco: None,
             graphs_enabled: !matches!(
                 std::env::var("PHYZ_CUDA_GRAPHS").as_deref(),
                 Ok("0") | Ok("off") | Ok("false")
@@ -1396,13 +1463,32 @@ impl<B: KernelBackend> BatchSim<B> {
         planes: &[BodyPlane],
         heightfield: Option<&Heightfield>,
     ) -> Result<usize, String> {
-        let (geom_data, collidable) =
-            pack_contact_geometry(&self.model, &contact, gains, planes, heightfield)?;
+        let (geom_data, collidable) = pack_contact_geometry(
+            &self.model,
+            &contact,
+            gains,
+            planes,
+            &self.body_pairs,
+            heightfield,
+        )?;
         let mut geometry = self.backend.alloc(geom_data.len().max(1))?;
         census::upload();
         self.backend.upload(&mut geometry, &geom_data)?;
 
-        let params = ContactParams::pack(&self.model, self.nworld, &contact, planes, heightfield);
+        let params = ContactParams::pack(
+            &self.model,
+            self.nworld,
+            &contact,
+            planes,
+            &self.body_pairs,
+            heightfield,
+        );
+        self.last_contact = Some((
+            contact,
+            gains.map(<[_]>::to_vec),
+            planes.to_vec(),
+            heightfield.cloned(),
+        ));
         let mut params_buf = self.backend.alloc(params.as_f32s().len())?;
         census::upload();
         self.backend.upload(&mut params_buf, params.as_f32s())?;
@@ -1431,6 +1517,167 @@ impl<B: KernelBackend> BatchSim<B> {
         // different pass count (penalty vs impulse).
         self.invalidate_graph();
         Ok(collidable)
+    }
+
+    /// Turn on body-body contact over `pairs` — normally
+    /// [`layout::body_contact_pairs`] for full self-collision, or a subset of
+    /// it. Rides on whichever contact surface was enabled (penalty or impulse,
+    /// ground / terrain / planes) and needs one: call it after
+    /// `enable_*contact*`, or before, and it applies at the next enable.
+    /// An empty slice turns body-body contact off.
+    ///
+    /// The broad phase is the pair table itself plus a bounding-sphere cull
+    /// per pair per sweep; the narrow phase is SAT over support functions with
+    /// up to [`layout::MAX_PAIR_PTS`] points per pair. See
+    /// `docs/gpu-humanoid-bench.md` for its tolerances against the CPU.
+    pub fn enable_body_contact(&mut self, pairs: &[layout::ShapePair]) -> Result<(), String> {
+        if pairs.len() > self.max_pairs {
+            return Err(format!(
+                "{} shape pairs but this model allows at most {}",
+                pairs.len(),
+                self.max_pairs
+            ));
+        }
+        self.body_pairs = pairs.to_vec();
+        if let Some((contact, gains, planes, hf)) = self.last_contact.clone() {
+            // Re-pack, keeping any per-world terrain/friction the caller set.
+            let world_hf = self.contact.as_ref().and_then(|c| c.world_hf.clone());
+            let world_fric = self.contact.as_ref().and_then(|c| c.world_fric.clone());
+            self.enable_contact(contact, gains.as_deref(), &planes, hf.as_ref())?;
+            if world_hf.is_some() || world_fric.is_some() {
+                return Err(
+                    "enable_body_contact after per-world terrain/friction: call it before \
+                     set_world_heightfields / set_world_friction"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Per-pair body-body contact readback, `[world][pair]`: the number of
+    /// points (0 = no contact), the deepest depth, the normal A -> B and the
+    /// first point (world), and the total normal force over the pair.
+    pub fn readback_pair_contacts(&self) -> Result<Vec<Vec<PairContact>>, String> {
+        census::sync();
+        self.backend.synchronize()?;
+        census::download();
+        let data = self.backend.download(&self.contact_state)?;
+        Ok(unpack_pair_contacts(
+            &data,
+            self.nworld,
+            self.model.nbodies(),
+            self.body_pairs.len(),
+        ))
+    }
+
+    /// Put a locomotion task's whole control step on device (`crate::loco`):
+    /// reward, terminal / timeout and reset, observation, policy and PD
+    /// targets, one launch per control period. PD control must already be
+    /// enabled on exactly `spec`'s joints, in its order
+    /// ([`crate::loco::LocoSpec::pd_dofs`]). `weights` is the flat policy
+    /// ([`crate::loco::LocoSpec::n_weights`]); `seed` the per-world RNG.
+    pub fn enable_loco(
+        &mut self,
+        spec: crate::loco::LocoSpec,
+        weights: &[f32],
+        seed: u64,
+    ) -> Result<(), String> {
+        spec.validate(&self.model)?;
+        let pd = self
+            .pd
+            .as_ref()
+            .ok_or("enable_loco needs enable_pd_control first")?;
+        if pd.n_dofs != spec.n_act() {
+            return Err(format!(
+                "loco drives {} joints but PD has {} DOFs",
+                spec.n_act(),
+                pd.n_dofs
+            ));
+        }
+        let task_h = spec.pack(weights)?;
+        let mut task = self.backend.alloc(task_h.len())?;
+        census::upload();
+        self.backend.upload(&mut task, &task_h)?;
+        let ws_h = spec.initial_wstate(self.nworld, seed);
+        let mut wstate = self.backend.alloc(ws_h.len())?;
+        census::upload();
+        self.backend.upload(&mut wstate, &ws_h)?;
+        let rollout = self
+            .backend
+            .alloc((spec.horizon * self.nworld * spec.row()).max(1))?;
+        self.loco = Some(LocoPass {
+            spec,
+            task,
+            wstate,
+            rollout,
+        });
+        self.invalidate_graph();
+        Ok(())
+    }
+
+    /// Replace the policy weights (a new learner iteration). One upload.
+    pub fn set_loco_weights(&mut self, weights: &[f32]) -> Result<(), String> {
+        let l = self.loco.as_mut().ok_or("loco not enabled")?;
+        let task_h = l.spec.pack(weights)?;
+        census::upload();
+        self.backend.upload(&mut l.task, &task_h)
+    }
+
+    /// One control period on device: the task pass, then `decimation`
+    /// physics steps through `step_many`. No host synchronisation.
+    pub fn loco_period(&mut self, decimation: usize) -> Result<(), String> {
+        self.launch_loco(0)?;
+        self.step_many(decimation)
+    }
+
+    /// Close the rollout: reward and done for its last step, then rewind
+    /// the slot counter. Call after the final `loco_period` of a rollout.
+    pub fn loco_close(&mut self) -> Result<(), String> {
+        self.launch_loco(1)
+    }
+
+    fn launch_loco(&mut self, mode: u32) -> Result<(), String> {
+        let args = LocoArgs {
+            nworld: self.nworld as u32,
+            nq: self.model.nq as u32,
+            nv: self.model.nv as u32,
+            nbodies: self.model.nbodies() as u32,
+            npairs: self.body_pairs.len() as u32,
+            mode,
+        };
+        let l = self.loco.as_mut().ok_or("loco not enabled")?;
+        let pd = self.pd.as_mut().ok_or("loco needs PD control")?;
+        census::kernel();
+        self.backend.launch_loco(
+            args,
+            &l.task,
+            &mut self.q,
+            &mut self.v,
+            &mut l.wstate,
+            &mut l.rollout,
+            &mut pd.targets,
+            &mut self.contact_state,
+        )
+    }
+
+    /// The rollout buffer, `[T][nworld][row]` (see `crate::loco`): one bulk
+    /// download, the only per-rollout transfer the collector makes.
+    pub fn readback_rollout(&self) -> Result<Vec<f32>, String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        census::sync();
+        self.backend.synchronize()?;
+        census::download();
+        self.backend.download(&l.rollout)
+    }
+
+    /// Per-world task state (episode counters and returns; see `crate::loco`).
+    pub fn readback_loco_state(&self) -> Result<Vec<f32>, String> {
+        let l = self.loco.as_ref().ok_or("loco not enabled")?;
+        census::sync();
+        self.backend.synchronize()?;
+        census::download();
+        self.backend.download(&l.wstate)
     }
 
     /// Replace the contact terrain in place. Same contract as

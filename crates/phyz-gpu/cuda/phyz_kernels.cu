@@ -684,6 +684,8 @@ typedef struct {
     u32 nworld, nbodies, nv;
     float ground_height, dt, friction;
     u32 nplanes, plane_base;
+    // Body-body shape pairs (0 = off); records follow the plane records.
+    u32 npairs;
     // Per-world terrain/friction (0 = shared). See ContactParams.
     u32 hf_wstride, fric_base1;
     // Impulse sweeps stop once the relative impulse change is below this
@@ -713,6 +715,7 @@ PHYZ_DEV cparams_t decode_cparams(const float* p) {
     c.solref_erp = p[21]; c.margin = p[22];
     c.solimp_dmin = p[23]; c.solimp_dmax = p[24]; c.solimp_width = p[25];
     c.solimp_mid = p[26]; c.solimp_power = p[27];
+    c.npairs = f_as_u(p[28]);
     return c;
 }
 
@@ -1030,6 +1033,254 @@ PHYZ_DEV v3 contact_pt(const float* geometry, u32 i, u32 gtype, u32 cpt, v3 n_bo
     if (gtype == 2u) return box_corner(geometry, i, cpt);
     if (gtype == 4u) return cylinder_point(geometry, i, n_body, cpt);
     return support_point(geometry, i, n_body);
+}
+
+
+// ── Body-body contact: shape pairs ──
+//
+// Mirrors the pair block in shaders.rs. A pair's narrow phase is SAT over the
+// support functions of both shapes, on a fixed candidate-axis set: the
+// direction between the shapes' closest core points (sphere = point, capsule
+// and cylinder = axis segment, box = its interior), every box face normal,
+// and the cross products of box edges with each other and with capsule /
+// cylinder axes. Exact for sphere, capsule and box pairs up to the axis set;
+// a cylinder's rim is only seen through its support function. One point per
+// pair, or up to MAX_PAIR_PTS incident-face corners when the separating axis
+// is a box face and the other shape is a box. See docs/gpu-humanoid-bench.md
+// for the tolerances this is held to against phyz_contact::find_contacts.
+#define PAIR_STRIDE 8u
+#define MAX_PAIR_PTS 4u
+#define PAIR_STATE_STRIDE (MAX_PAIR_PTS * 3u + 9u)
+#define PAIR_RB_OFF (MAX_PAIR_PTS * 3u)
+
+struct wshape {
+    u32 t;        // 1 sphere, 2 box (mesh AABB too), 3 capsule, 4 cylinder
+    v3 c;         // centre, world
+    v3 ax[3];     // shape axes, world
+    float h[3];   // box half extents; sphere/capsule/cylinder: h[0] radius, h[1] half length
+};
+
+PHYZ_DEV wshape world_shape(const float* geometry, u32 g, r9 brot, v3 bpos) {
+    u32 gb = g * GEOM_STRIDE;
+    wshape s;
+    s.t = (u32)geometry[gb];
+    r9 o_r = geom_origin_rot(geometry, g);
+    v3 o_p = geom_origin_pos(geometry, g);
+    for (u32 k = 0; k < 3u; k++) {
+        v3 e = v3_(k == 0u ? 1.0f : 0.0f, k == 1u ? 1.0f : 0.0f, k == 2u ? 1.0f : 0.0f);
+        s.ax[k] = rot_mul(brot, rot_tmul(o_r, e));
+    }
+    v3 local_c = v3_(0.0f, 0.0f, 0.0f);
+    s.h[0] = geometry[gb + 1u]; s.h[1] = 0.0f; s.h[2] = 0.0f;
+    if (s.t == 2u) { s.h[1] = geometry[gb + 2u]; s.h[2] = geometry[gb + 3u]; }
+    else if (s.t == 3u || s.t == 4u) { s.h[1] = 0.5f * geometry[gb + 2u]; }
+    else if (s.t == 5u) {
+        v3 mn = v3_(geometry[gb + 1u], geometry[gb + 2u], geometry[gb + 3u]);
+        v3 mx = v3_(geometry[gb + 4u], geometry[gb + 5u], geometry[gb + 6u]);
+        local_c = v3_scale(v3_add(mn, mx), 0.5f);
+        s.h[0] = 0.5f * (mx.x - mn.x); s.h[1] = 0.5f * (mx.y - mn.y); s.h[2] = 0.5f * (mx.z - mn.z);
+        s.t = 2u;
+    }
+    v3 cb = v3_add(o_p, rot_tmul(o_r, local_c));
+    s.c = v3_add(bpos, rot_mul(brot, cb));
+    return s;
+}
+
+// Furthest point of the shape along world direction d (not necessarily unit).
+// A tie on a box axis resolves to the face centre, as the ground pass does.
+PHYZ_DEV v3 shape_support(const wshape* s, v3 d) {
+    v3 p = s->c;
+    if (s->t == 2u) {
+        for (u32 k = 0; k < 3u; k++) p = v3_add(p, v3_scale(s->ax[k], s->h[k] * fsign(v3_dot(d, s->ax[k]))));
+        return p;
+    }
+    v3 dn = v3_normalize(d);
+    if (s->t == 1u) return v3_add(p, v3_scale(dn, s->h[0]));
+    float da = v3_dot(d, s->ax[2]);
+    p = v3_add(p, v3_scale(s->ax[2], s->h[1] * fsign(da)));
+    if (s->t == 3u) return v3_add(p, v3_scale(dn, s->h[0]));
+    v3 rad = v3_sub(d, v3_scale(s->ax[2], da));
+    float rl = v3_len(rad);
+    if (rl > 1e-9f) p = v3_add(p, v3_scale(rad, s->h[0] / rl));
+    return p;
+}
+
+// shape_support, but a tie (a flat face, a capsule side) resolves to the
+// point nearest `target` rather than to the face centre. This is where the
+// single contact point goes: a sphere resting off-centre on a box must be
+// pushed at its own contact, not at the middle of the face, or the lever arm
+// is wrong and it rocks.
+PHYZ_DEV v3 shape_support_near(const wshape* s, v3 d, v3 target) {
+    float dl = v3_len(d);
+    float tie = 1e-4f * dl;
+    v3 rel = v3_sub(target, s->c);
+    if (s->t == 2u) {
+        v3 p = s->c;
+        for (u32 k = 0; k < 3u; k++) {
+            float dk = v3_dot(d, s->ax[k]);
+            float x = fabsf(dk) <= tie ? fclamp(v3_dot(rel, s->ax[k]), -s->h[k], s->h[k])
+                                       : s->h[k] * fsign(dk);
+            p = v3_add(p, v3_scale(s->ax[k], x));
+        }
+        return p;
+    }
+    if (s->t == 1u) return shape_support(s, d);
+    float da = v3_dot(d, s->ax[2]);
+    if (fabsf(da) > tie) return shape_support(s, d);
+    v3 c2 = v3_add(s->c, v3_scale(s->ax[2], fclamp(v3_dot(rel, s->ax[2]), -s->h[1], s->h[1])));
+    wshape t = *s; t.c = c2; t.h[1] = 0.0f;
+    return shape_support(&t, d);
+}
+
+// Core segment (p0, p1) of a shape: its axis for capsule / cylinder, a point
+// otherwise.
+PHYZ_DEV void shape_core(const wshape* s, v3* p0, v3* p1) {
+    if (s->t == 3u || s->t == 4u) {
+        *p0 = v3_sub(s->c, v3_scale(s->ax[2], s->h[1]));
+        *p1 = v3_add(s->c, v3_scale(s->ax[2], s->h[1]));
+    } else { *p0 = s->c; *p1 = s->c; }
+}
+
+// Closest point of a box to world point p.
+PHYZ_DEV v3 box_clamp(const wshape* s, v3 p) {
+    v3 d = v3_sub(p, s->c);
+    v3 out = s->c;
+    for (u32 k = 0; k < 3u; k++)
+        out = v3_add(out, v3_scale(s->ax[k], fclamp(v3_dot(d, s->ax[k]), -s->h[k], s->h[k])));
+    return out;
+}
+
+// Closest points between segments [p1,q1] and [p2,q2] (Ericson 5.1.9).
+PHYZ_DEV void seg_seg(v3 p1, v3 q1, v3 p2, v3 q2, v3* c1, v3* c2) {
+    v3 d1 = v3_sub(q1, p1), d2 = v3_sub(q2, p2), r = v3_sub(p1, p2);
+    float a = v3_dot(d1, d1), e = v3_dot(d2, d2), f = v3_dot(d2, r);
+    float s = 0.0f, t = 0.0f;
+    if (a <= 1e-12f && e <= 1e-12f) { *c1 = p1; *c2 = p2; return; }
+    if (a <= 1e-12f) { t = fclamp(f / e, 0.0f, 1.0f); }
+    else {
+        float c = v3_dot(d1, r);
+        if (e <= 1e-12f) { s = fclamp(-c / a, 0.0f, 1.0f); }
+        else {
+            float b = v3_dot(d1, d2), den = a * e - b * b;
+            s = den > 1e-12f ? fclamp((b * f - c * e) / den, 0.0f, 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) { t = 0.0f; s = fclamp(-c / a, 0.0f, 1.0f); }
+            else if (t > 1.0f) { t = 1.0f; s = fclamp((b - c) / a, 0.0f, 1.0f); }
+        }
+    }
+    *c1 = v3_add(p1, v3_scale(d1, s));
+    *c2 = v3_add(p2, v3_scale(d2, t));
+}
+
+// Overlap of A and B along unit axis n oriented A -> B: max_A(n) - min_B(n).
+PHYZ_DEV float sat_overlap(const wshape* a, const wshape* b, v3 n) {
+    return v3_dot(shape_support(a, n), n) - v3_dot(shape_support(b, v3_neg(n)), n);
+}
+
+// Narrow phase. Returns the number of points (0 = separated beyond margin);
+// n_out is the unit normal A -> B, pts/depths the contact points (world,
+// midway between the surfaces) and their depths (negative = within margin).
+PHYZ_DEV u32 pair_narrow(const wshape* a, const wshape* b, float margin,
+                         v3* n_out, v3* pts, float* depths) {
+    v3 ab = v3_sub(b->c, a->c);
+    float best = 3.0e38f;
+    v3 bn = v3_(0.0f, 0.0f, 1.0f);
+    u32 face_of = 0u;   // 1: a box face of A, 2: of B
+    u32 face_k = 0u;
+
+    // Candidate axes. Up to: 1 core + 1 centre + 6 faces + 9 edge crosses
+    // + 2 per cylinder (its cap normal and the radial direction toward the
+    // other shape's closest core point).
+    v3 axes[21]; u32 tag[21]; u32 na = 0u;
+    v3 ca, cb;
+    {
+        v3 a0, a1, b0, b1;
+        shape_core(a, &a0, &a1); shape_core(b, &b0, &b1);
+        seg_seg(a0, a1, b0, b1, &ca, &cb);
+        // Refine into box interiors (two passes settles a point against a box).
+        for (u32 it = 0; it < 2u; it++) {
+            if (a->t == 2u) ca = box_clamp(a, cb);
+            if (b->t == 2u) cb = box_clamp(b, ca);
+        }
+        axes[na] = v3_sub(cb, ca); tag[na] = 0u; na++;
+        axes[na] = ab; tag[na] = 0u; na++;
+        v3 dd = v3_sub(cb, ca);
+        if (a->t == 4u) {
+            axes[na] = a->ax[2]; tag[na] = 0u; na++;
+            axes[na] = v3_sub(dd, v3_scale(a->ax[2], v3_dot(dd, a->ax[2]))); tag[na] = 0u; na++;
+        }
+        if (b->t == 4u) {
+            axes[na] = b->ax[2]; tag[na] = 0u; na++;
+            axes[na] = v3_sub(dd, v3_scale(b->ax[2], v3_dot(dd, b->ax[2]))); tag[na] = 0u; na++;
+        }
+    }
+    if (a->t == 2u) for (u32 k = 0; k < 3u; k++) { axes[na] = a->ax[k]; tag[na] = 10u + k; na++; }
+    if (b->t == 2u) for (u32 k = 0; k < 3u; k++) { axes[na] = b->ax[k]; tag[na] = 20u + k; na++; }
+    {
+        u32 ea = a->t == 2u ? 3u : ((a->t == 3u || a->t == 4u) ? 1u : 0u);
+        u32 eb = b->t == 2u ? 3u : ((b->t == 3u || b->t == 4u) ? 1u : 0u);
+        for (u32 i = 0; i < ea; i++)
+            for (u32 j = 0; j < eb; j++) {
+                v3 x = cross3(a->ax[ea == 1u ? 2u : i], b->ax[eb == 1u ? 2u : j]);
+                axes[na] = x; tag[na] = 0u; na++;
+            }
+    }
+    for (u32 k = 0; k < na; k++) {
+        float l = v3_len(axes[k]);
+        if (l < 1e-6f) continue;
+        v3 n = v3_scale(axes[k], 1.0f / l);
+        if (v3_dot(n, ab) < 0.0f) n = v3_neg(n);
+        float ov = sat_overlap(a, b, n);
+        // Ties go to the earlier axis; the core axis is first.
+        if (ov < best - 1e-7f) {
+            best = ov; bn = n;
+            face_of = tag[k] >= 20u ? 2u : (tag[k] >= 10u ? 1u : 0u);
+            face_k = tag[k] % 10u;
+        }
+    }
+    if (best < -margin) return 0u;
+    *n_out = bn;
+
+    // Face-vs-box: the incident face of the other box, clipped to the
+    // reference face, up to four corners.
+    if (face_of != 0u && a->t == 2u && b->t == 2u) {
+        const wshape* ref = face_of == 1u ? a : b;
+        const wshape* inc = face_of == 1u ? b : a;
+        v3 rn = face_of == 1u ? bn : v3_neg(bn);   // reference outward normal
+        float rface = v3_dot(shape_support(ref, rn), rn);
+        // Incident face: the face of `inc` most opposed to rn.
+        u32 ia = 0u; float best_d = -1.0f;
+        for (u32 k = 0; k < 3u; k++) {
+            float d = fabsf(v3_dot(inc->ax[k], rn));
+            if (d > best_d) { best_d = d; ia = k; }
+        }
+        float sg = v3_dot(inc->ax[ia], rn) > 0.0f ? -1.0f : 1.0f;
+        u32 i1 = (ia + 1u) % 3u, i2 = (ia + 2u) % 3u;
+        u32 r1 = (face_k + 1u) % 3u, r2 = (face_k + 2u) % 3u;
+        u32 np = 0u;
+        for (u32 c = 0; c < 4u; c++) {
+            float s1 = (c & 1u) ? 1.0f : -1.0f, s2 = (c & 2u) ? 1.0f : -1.0f;
+            v3 pc = v3_add(inc->c, v3_add(v3_scale(inc->ax[ia], sg * inc->h[ia]),
+                     v3_add(v3_scale(inc->ax[i1], s1 * inc->h[i1]), v3_scale(inc->ax[i2], s2 * inc->h[i2]))));
+            // Clamp into the reference face's rectangle.
+            v3 d = v3_sub(pc, ref->c);
+            float u1 = fclamp(v3_dot(d, ref->ax[r1]), -ref->h[r1], ref->h[r1]);
+            float u2 = fclamp(v3_dot(d, ref->ax[r2]), -ref->h[r2], ref->h[r2]);
+            float dz = v3_dot(d, rn);
+            pc = v3_add(ref->c, v3_add(v3_add(v3_scale(ref->ax[r1], u1), v3_scale(ref->ax[r2], u2)), v3_scale(rn, dz)));
+            float depth = rface - v3_dot(pc, rn);
+            if (depth < -margin) continue;
+            pts[np] = v3_add(pc, v3_scale(rn, 0.5f * depth));
+            depths[np] = depth;
+            np++;
+        }
+        if (np > 0u) return np;
+    }
+    v3 pa = shape_support_near(a, bn, cb);
+    v3 pb = shape_support_near(b, v3_neg(bn), ca);
+    pts[0] = v3_scale(v3_add(pa, pb), 0.5f);
+    depths[0] = best;
+    return 1u;
 }
 
 PHYZ_DEV void add_ext(float* ext_forces, u32 ef_base, v3 torque, v3 force) {
@@ -1851,6 +2102,119 @@ PHYZ_DEV float contact_thread_c(u32 world_idx, const float* cparams,
                            penetration, sup_w, n_w, f_w, f_n);
         }
     }
+    }
+
+    // ── Body-body contact over the static pair table ──
+    //
+    // Mirrors shaders.rs. The narrow phase depends on q alone, but it is
+    // re-run every sweep rather than cached: with a bounding-sphere cull most
+    // pairs cost two loads and a compare. Warm-start impulses and readback
+    // live in a tail of contact_state, after every world's per-body blocks.
+    if (cp.npairs > 0u) {
+        u32 pair_base = cp.plane_base + cp.nplanes * PLANE_STRIDE;
+        u32 tail = cp.nworld * nb * CS_STRIDE;
+        for (u32 p = 0; p < cp.npairs; p++) {
+            u32 pr = pair_base + p * PAIR_STRIDE;
+            u32 ga = f_as_u(geometry[pr]), gb2 = f_as_u(geometry[pr + 1u]);
+            u32 ba = f_as_u(geometry[pr + 2u]), bb = f_as_u(geometry[pr + 3u]);
+            u32 ps = tail + (world_idx * cp.npairs + p) * PAIR_STATE_STRIDE;
+            wshape sa = world_shape(geometry, ga, w_rot[ba], w_pos[ba]);
+            wshape sb = world_shape(geometry, gb2, w_rot[bb], w_pos[bb]);
+            float reach = geometry[pr + 4u] + geometry[pr + 5u] + cp.margin;
+            u32 np = 0u;
+            v3 n_w = v3_(0.0f, 0.0f, 1.0f);
+            v3 pts[MAX_PAIR_PTS]; float dep[MAX_PAIR_PTS];
+            v3 dc = v3_sub(sb.c, sa.c);
+            if (v3_dot(dc, dc) <= reach * reach)
+                np = pair_narrow(&sa, &sb, solve_mode == 1u ? cp.margin : 0.0f, &n_w, pts, dep);
+            if (solve_mode != 1u) {
+                // Penalty mode drops points that are not penetrating.
+                u32 k2 = 0u;
+                for (u32 k = 0; k < np; k++) if (dep[k] > 0.0f) { pts[k2] = pts[k]; dep[k2] = dep[k]; k2++; }
+                np = k2;
+            }
+            for (u32 k = np; k < MAX_PAIR_PTS; k++) {
+                contact_state[ps + k * 3u] = 0.0f;
+                contact_state[ps + k * 3u + 1u] = 0.0f;
+                contact_state[ps + k * 3u + 2u] = 0.0f;
+            }
+            u32 rb = ps + PAIR_RB_OFF;
+            for (u32 k = 0; k < 9u; k++) contact_state[rb + k] = 0.0f;
+            if (np == 0u) continue;
+            contact_state[rb] = (float)np;
+            contact_state[rb + 1u] = dep[0];
+            contact_state[rb + 2u] = n_w.x; contact_state[rb + 3u] = n_w.y; contact_state[rb + 4u] = n_w.z;
+            contact_state[rb + 5u] = pts[0].x; contact_state[rb + 6u] = pts[0].y; contact_state[rb + 7u] = pts[0].z;
+            float fn_sum = 0.0f;
+
+            for (u32 k = 0; k < np; k++) {
+                if (dep[k] > contact_state[rb + 1u]) contact_state[rb + 1u] = dep[k];
+                float penetration = dep[k];
+                // Body-frame lever arms of the shared point on each body.
+                v3 r_a = rot_tmul(w_rot[ba], v3_sub(pts[k], w_pos[ba]));
+                v3 r_b = rot_tmul(w_rot[bb], v3_sub(pts[k], w_pos[bb]));
+                v3 v_a = rot_mul(w_rot[ba], v3_add(w_lin[ba], cross3(w_omega[ba], r_a)));
+                v3 v_b = rot_mul(w_rot[bb], v3_add(w_lin[bb], cross3(w_omega[bb], r_b)));
+                // B relative to A, so a positive normal impulse pushes B along n.
+                v3 v_rel = v3_sub(v_b, v_a);
+                float v_normal = v3_dot(v_rel, n_w);
+                v3 n_a = rot_tmul(w_rot[ba], n_w), n_b = rot_tmul(w_rot[bb], n_w);
+                float m_n = 1.0f / (1.0f / contact_eff_mass(bodies, ba, r_a, n_a)
+                                  + 1.0f / contact_eff_mass(bodies, bb, r_b, n_b));
+                v3 f_w;
+                if (solve_mode == 1u) {
+                    u32 slot = ps + k * 3u;
+                    v3 pf = v3_(contact_state[slot], contact_state[slot + 1u], contact_state[slot + 2u]);
+                    v3 pu, pw; contact_tangents(n_w, &pu, &pw);
+                    float ann = (float)np / fmax_(m_n, 1e-9f);
+                    float d_imp = impedance_at(&cp, penetration);
+                    float bias = d_imp * cp.solref_erp * fmax_(penetration, 0.0f) / fmax_(dt, 1e-9f);
+                    float ee = effective_restitution(&cp, cp.restitution, fmin_(v_normal, 0.0f));
+                    float nf = fmax_((bias - (v_normal * (1.0f + ee) - ann * pf.x)) / ann, 0.0f);
+                    float m_u = 1.0f / (1.0f / contact_eff_mass(bodies, ba, r_a, rot_tmul(w_rot[ba], pu))
+                                      + 1.0f / contact_eff_mass(bodies, bb, r_b, rot_tmul(w_rot[bb], pu)));
+                    float m_w = 1.0f / (1.0f / contact_eff_mass(bodies, ba, r_a, rot_tmul(w_rot[ba], pw))
+                                      + 1.0f / contact_eff_mass(bodies, bb, r_b, rot_tmul(w_rot[bb], pw)));
+                    float auu = (float)np / fmax_(m_u, 1e-9f);
+                    float aww = (float)np / fmax_(m_w, 1e-9f);
+                    float tu = -(v3_dot(v_rel, pu) - auu * pf.y) / auu;
+                    float tw = -(v3_dot(v_rel, pw) - aww * pf.z) / aww;
+                    float lim = cp.friction * nf;
+                    float tn = sqrtf(tu * tu + tw * tw);
+                    if (tn > lim) { float sc = tn > 0.0f ? lim / tn : 0.0f; tu *= sc; tw *= sc; }
+                    cv_move = fmax_(cv_move, fmax_(fabsf(nf - pf.x), fmax_(fabsf(tu - pf.y), fabsf(tw - pf.z))));
+                    cv_max = fmax_(cv_max, nf);
+                    contact_state[slot] = nf; contact_state[slot + 1u] = tu; contact_state[slot + 2u] = tw;
+                    f_w = v3_scale(v3_add(v3_add(v3_scale(n_w, nf), v3_scale(pu, tu)), v3_scale(pw, tw)),
+                                   1.0f / fmax_(dt, 1e-9f));
+                    fn_sum += nf / fmax_(dt, 1e-9f);
+                } else {
+                    // Penalty: the gentler of the two bodies' per-shape gains.
+                    float kk = fmin_(geometry[ga * GEOM_STRIDE + 8u], geometry[gb2 * GEOM_STRIDE + 8u]) / (float)np;
+                    float dd = fmin_(geometry[ga * GEOM_STRIDE + 9u], geometry[gb2 * GEOM_STRIDE + 9u]) / (float)np;
+                    kk = fmin_(kk, max_stiffness(m_n, dt));
+                    dd = fmin_(dd, max_damping(m_n, dt));
+                    float f_n = fmax_(kk * penetration - dd * v_normal, 0.0f);
+                    f_w = v3_scale(n_w, f_n);
+                    v3 v_tan = v3_sub(v_rel, v3_scale(n_w, v_normal));
+                    float vt = v3_len(v_tan);
+                    if (vt > 1e-6f) {
+                        v3 t_dir = v3_scale(v_tan, 1.0f / vt);
+                        float m_t = 1.0f / (1.0f / contact_eff_mass(bodies, ba, r_a, rot_tmul(w_rot[ba], t_dir))
+                                          + 1.0f / contact_eff_mass(bodies, bb, r_b, rot_tmul(w_rot[bb], t_dir)));
+                        float f_t = fmin_(coulomb(cp.friction * f_n, vt), max_damping(m_t, dt) * vt);
+                        f_w = v3_sub(f_w, v3_scale(t_dir, f_t));
+                    }
+                    fn_sum += f_n;
+                }
+                // Action on B along +n, reaction on A.
+                v3 fb = rot_tmul(w_rot[bb], f_w);
+                add_ext(ext_forces, ef_env_base + bb * 6u, cross3(r_b, fb), fb);
+                v3 fa = rot_tmul(w_rot[ba], v3_neg(f_w));
+                add_ext(ext_forces, ef_env_base + ba * 6u, cross3(r_a, fa), fa);
+            }
+            contact_state[rb + 8u] = fn_sum;
+        }
     }
     return cv_move / fmax_(cv_max, 1e-12f);
 }
@@ -2816,7 +3180,175 @@ PHYZ_DEV void contact_thread(u32 world_idx, const float* cparams,
                      contact_state, hf_heights, qdd, (fk_cache_t*)0, PHYZ_FK_PLAIN);
 }
 
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Locomotion task pass: the whole control step of an RL collector, on device.
+// One thread per world. Mirrors `loco::reference_step` (Rust, f32) and
+// LOCO_SHADER (WGSL) line for line; `src/loco.rs` documents every layout.
+//
+// mode 0, per control step:
+//   1. if this rollout already has a step, close it: reward and terminal /
+//      timeout from the post-physics state; on either, reset the world (init
+//      pose + noise, zero velocity, contact warm starts cleared);
+//   2. observe; 3. MLP (two tanh hidden layers) -> mean; Gaussian sample,
+//      log-prob; 4. PD targets = q_ref + scale * clamp(a, -3, 3).
+// mode 1: close the rollout's last step, and rewind the slot counter.
+//
+// State that changes per call (slot, episode step, RNG) lives in `wstate`, not
+// in arguments, so a captured graph of N control periods replays correctly.
+// ═══════════════════════════════════════════════════════════════════════════
+#define LOCO_HDR 32u
+#define LOCO_WS 8u
+#define LOCO_MAX_IN 128u
+#define LOCO_MAX_H 256u
+
+PHYZ_DEV u32 loco_rng(float* ws) {
+    u32 x = f_as_u(ws[0]);
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    ws[0] = u_as_f(x);
+    return x;
+}
+PHYZ_DEV float loco_uniform(float* ws) {
+    // (0, 1]: never 0, so log() below is finite.
+    return ((float)(loco_rng(ws) >> 8) + 1.0f) * (1.0f / 16777216.0f);
+}
+PHYZ_DEV float loco_normal(float* ws) {
+    float u1 = loco_uniform(ws), u2 = loco_uniform(ws);
+    return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
+}
+
+// World->body rotation of the free base, and its world height.
+PHYZ_DEV r9 loco_base_rot(const float* q, u32 qb) {
+    v3 w = v3_(q[qb], q[qb + 1u], q[qb + 2u]);
+    return quat_to_rot(quat_exp(v3_scale(w, -1.0f)));
+}
+
+PHYZ_DEV void loco_thread(u32 w, u32 nworld, u32 nq, u32 nv, u32 nb, u32 npairs, u32 mode,
+                          const float* task, float* q, float* v, float* wstate,
+                          float* rollout, float* targets, float* contact_state) {
+    if (w >= nworld) return;
+    u32 na = f_as_u(task[0]), n_in = f_as_u(task[1]), n_h = f_as_u(task[2]);
+    u32 T = f_as_u(task[3]), bq = f_as_u(task[4]), bv = f_as_u(task[5]);
+    float max_ep = task[6];
+    float scale = task[8], v_cmd = task[9], term_h = task[10], term_up = task[11];
+    float noise = task[12], z_off = task[13];
+    float w_vel = task[14], w_up = task[15], w_alive = task[16], w_rate = task[17];
+    const float* q_idx = task + LOCO_HDR;
+    const float* v_idx = q_idx + na;
+    const float* q_ref = v_idx + na;
+    const float* init_q = q_ref + na;
+    const float* init_v = init_q + nq;
+    const float* W1 = init_v + nv;
+    const float* b1 = W1 + n_h * n_in;
+    const float* W2 = b1 + n_h;
+    const float* b2 = W2 + n_h * n_h;
+    const float* W3 = b2 + n_h;
+    const float* b3 = W3 + na * n_h;
+    const float* log_std = b3 + na;
+
+    float* ws = wstate + w * (LOCO_WS + na);
+    float* prev_a = ws + LOCO_WS;
+    float* qw = q + w * nq;
+    float* vw = v + w * nv;
+    u32 RS = n_in + na + 3u;
+    u32 slot = (u32)ws[2];
+
+    // ── close the previous step ──
+    if (slot > 0u) {
+        u32 s = slot - 1u;
+        float* row = rollout + ((unsigned long long)s * nworld + w) * RS;
+        r9 E = loco_base_rot(qw, bq);
+        float height = z_off + qw[bq + 5u];
+        float up = E.r[8];
+        v3 vl = v3_(vw[bv + 3u], vw[bv + 4u], vw[bv + 5u]);
+        float vx = E.r[0] * vl.x + E.r[3] * vl.y + E.r[6] * vl.z;
+        float dv = vx - v_cmd;
+        float r = w_vel * expf(-dv * dv / 0.25f) + w_up * up + w_alive - w_rate * ws[3];
+        bool finite = height == height && up == up && vx == vx;
+        float done = 0.0f;
+        if (!finite || height < term_h || up < term_up) done = 1.0f;
+        else if (ws[1] >= max_ep) done = 2.0f;
+        if (!finite) r = 0.0f;
+        row[n_in + na + 1u] = r;
+        row[n_in + na + 2u] = done;
+        ws[4] += r;
+        if (done != 0.0f) {
+            ws[5] += 1.0f;
+            ws[6] += ws[4];
+            ws[4] = 0.0f;
+            ws[1] = 0.0f;
+            for (u32 k = 0; k < nq; k++) qw[k] = init_q[k];
+            for (u32 k = 0; k < nv; k++) vw[k] = init_v[k];
+            for (u32 k = 0; k < na; k++) {
+                qw[(u32)q_idx[k]] += noise * (2.0f * loco_uniform(ws) - 1.0f);
+                prev_a[k] = 0.0f;
+            }
+            // Warm starts belong to the old episode.
+            for (u32 b = 0; b < nb; b++) {
+                float* cs = contact_state + (w * nb + b) * CS_STRIDE;
+                for (u32 k = CS_IMPULSE_OFF; k < CS_PLANE_RB_OFF; k++) cs[k] = 0.0f;
+            }
+            float* pt = contact_state + nworld * nb * CS_STRIDE + w * npairs * PAIR_STATE_STRIDE;
+            for (u32 k = 0; k < npairs * PAIR_STATE_STRIDE; k++) pt[k] = 0.0f;
+        }
+    }
+    if (mode == 1u) { ws[2] = 0.0f; return; }
+    if (slot >= T) return;
+
+    // ── observe ──
+    float x[LOCO_MAX_IN];
+    {
+        r9 E = loco_base_rot(qw, bq);
+        x[0] = -E.r[2]; x[1] = -E.r[5]; x[2] = -E.r[8];   // gravity, body frame
+        for (u32 k = 0; k < 6u; k++) x[3u + k] = vw[bv + k];
+        for (u32 k = 0; k < na; k++) {
+            x[9u + k] = qw[(u32)q_idx[k]] - q_ref[k];
+            x[9u + na + k] = vw[(u32)v_idx[k]];
+            x[9u + 2u * na + k] = prev_a[k];
+        }
+    }
+    float* row = rollout + ((unsigned long long)slot * nworld + w) * RS;
+    for (u32 k = 0; k < n_in; k++) row[k] = x[k];
+
+    // ── policy ──
+    float h1[LOCO_MAX_H], h2[LOCO_MAX_H];
+    for (u32 j = 0; j < n_h; j++) {
+        float acc = b1[j];
+        for (u32 k = 0; k < n_in; k++) acc += W1[j * n_in + k] * x[k];
+        h1[j] = tanhf(acc);
+    }
+    for (u32 j = 0; j < n_h; j++) {
+        float acc = b2[j];
+        for (u32 k = 0; k < n_h; k++) acc += W2[j * n_h + k] * h1[k];
+        h2[j] = tanhf(acc);
+    }
+    float logp = 0.0f, rate = 0.0f;
+    for (u32 i = 0; i < na; i++) {
+        float mean = b3[i];
+        for (u32 k = 0; k < n_h; k++) mean += W3[i * n_h + k] * h2[k];
+        float eps = loco_normal(ws);
+        float a = mean + expf(log_std[i]) * eps;
+        logp += -0.5f * eps * eps - log_std[i] - 0.91893853f;
+        row[n_in + i] = a;
+        float da = a - prev_a[i];
+        rate += da * da;
+        prev_a[i] = a;
+        targets[w * na + i] = q_ref[i] + scale * fclamp(a, -3.0f, 3.0f);
+    }
+    row[n_in + na] = logp;
+    ws[3] = rate;
+    ws[1] += 1.0f;
+    ws[2] = (float)(slot + 1u);
+}
+
 #if PHYZ_ON_DEVICE
+
+extern "C" __global__ void phyz_loco(u32 nworld, u32 nq, u32 nv, u32 nb, u32 npairs, u32 mode,
+                                     const float* task, float* q, float* v, float* wstate,
+                                     float* rollout, float* targets, float* contact_state) {
+    loco_thread(blockIdx.x * blockDim.x + threadIdx.x, nworld, nq, nv, nb, npairs, mode,
+                task, q, v, wstate, rollout, targets, contact_state);
+}
 
 extern "C" __global__ void phyz_pd(u32 nworld, u32 nq, u32 nv, u32 n_dofs,
                                    const float* dofs, const float* q, const float* v,
@@ -2947,6 +3479,15 @@ extern "C" __global__ void phyz_policy(u32 nworld, u32 n_in, u32 n_h, u32 n_out,
 }
 
 #else  // host: walk the grid serially
+
+extern "C" void phyz_host_loco(u32 n_threads, u32 nworld, u32 nq, u32 nv, u32 nb, u32 npairs,
+                               u32 mode, const float* task, float* q, float* v, float* wstate,
+                               float* rollout, float* targets, float* contact_state) {
+    for (u32 t = 0; t < n_threads; t++)
+        loco_thread(t, nworld, nq, nv, nb, npairs, mode, task, q, v, wstate, rollout, targets,
+                    contact_state);
+}
+
 
 extern "C" void phyz_host_pd(u32 n_threads, u32 nworld, u32 nq, u32 nv, u32 n_dofs,
                              const float* dofs, const float* q, const float* v,
