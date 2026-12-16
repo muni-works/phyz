@@ -1,0 +1,25 @@
+[package]
+name = "phyz-usd"
+version.workspace = true
+edition.workspace = true
+# openusd 0.9 needs 1.96; the rest of the workspace stays at 1.94.
+rust-version = "1.96"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "OpenUSD (UsdPhysics) importer for the phyz physics engine: rigid bodies, joints, colliders and mass"
+keywords = ["usd", "openusd", "robotics", "physics", "isaac"]
+categories = ["parsing", "science::robotics", "simulation"]
+readme = "README.md"
+
+[dependencies]
+phyz-math.workspace = true
+phyz-model.workspace = true
+# Pure-Rust USD: .usda, .usdc and .usdz, with composition (references,
+# payloads, sublayers, variants, instancing). No C++ toolchain.
+openusd = "0.9"
+thiserror = "2.0"
+
+[dev-dependencies]
+phyz-mjcf.workspace = true
+phyz-rigid.workspace = true
