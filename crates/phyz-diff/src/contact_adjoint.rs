@@ -918,6 +918,57 @@ pub fn convex_rollout_objective_and_state(
     (value, state)
 }
 
+/// The per-state value of a running cost: `c_k(q_k, v_k)`.
+pub type RunningValueFn<'a> = &'a dyn Fn(usize, &[f64], &[f64]) -> f64;
+/// Its gradient `(∂c_k/∂q_k, ∂c_k/∂v_k)`, or `None` where `c_k` is zero.
+pub type RunningGradientFn<'a> = &'a dyn Fn(usize, &[f64], &[f64]) -> Option<(Vec<f64>, Vec<f64>)>;
+
+/// A running cost `Σ_{k=0}^{T} c_k(q_k, v_k)` over the rollout's states:
+/// `k` is the number of steps taken, so `k = 0` is `(q0, v0)` and `k = T` is
+/// the final state. One adjoint pass prices every term: each `∂c_k/∂s_k` is
+/// added to the costate when the backward sweep reaches state `k`.
+///
+/// A loss over K frames of one trajectory is then one pass, not K: a sparse
+/// cost returns `None` from `gradient` (and 0 from `value`) between frames.
+pub struct RunningCost<'a> {
+    /// `c_k(q_k, v_k)`.
+    pub value: RunningValueFn<'a>,
+    /// `(∂c_k/∂q_k, ∂c_k/∂v_k)`, or `None` for a zero term.
+    pub gradient: RunningGradientFn<'a>,
+}
+
+/// [`convex_rollout_objective_and_state`] with a running cost: `J = g(s_T) +
+/// Σ_k c_k(s_k)`, `objective` optional. The FD oracle for
+/// [`convex_adjoint_gradient_with`].
+pub fn convex_rollout_objective_running(
+    rollout: &ConvexContactRollout,
+    objective: Option<&FinalStateObjective>,
+    running: &RunningCost,
+) -> (f64, State) {
+    let model = rollout.model;
+    let mut state = model.default_state();
+    state.q = rollout.q0.clone();
+    state.v = rollout.v0.clone();
+    let mut cache = ContactCache::default();
+    let mut j = (running.value)(0, state.q.as_slice(), state.v.as_slice());
+    for t in 0..rollout.steps {
+        state.ctrl = (rollout.ctrl)(t);
+        forward_step(
+            model,
+            &mut state,
+            rollout.ground_height,
+            &rollout.material,
+            &rollout.config,
+            &mut cache,
+        );
+        j += (running.value)(t + 1, state.q.as_slice(), state.v.as_slice());
+    }
+    if let Some(o) = objective {
+        j += (o.value)(state.q.as_slice(), state.v.as_slice());
+    }
+    (j, state)
+}
+
 // ---------------------------------------------------------------------------
 // Backward pass
 // ---------------------------------------------------------------------------
@@ -1581,18 +1632,58 @@ pub fn convex_adjoint_gradient(
     rollout: &ConvexContactRollout,
     objective: &FinalStateObjective,
 ) -> Result<ConvexAdjointGradients, ConvexAdjointError> {
+    convex_adjoint_gradient_with(rollout, Some(objective), None)
+}
+
+/// [`convex_adjoint_gradient`] for `J = g(s_T) + Σ_k c_k(s_k)`: a terminal
+/// objective (optional) plus a [`RunningCost`] (optional), in **one** forward
+/// rollout and **one** backward pass. `ConvexAdjointGradients::objective` is
+/// the whole `J`.
+pub fn convex_adjoint_gradient_with(
+    rollout: &ConvexContactRollout,
+    objective: Option<&FinalStateObjective>,
+    running: Option<&RunningCost>,
+) -> Result<ConvexAdjointGradients, ConvexAdjointError> {
     let model = rollout.model;
     let nq = model.nq;
     let nv = model.nv;
     let nb = model.bodies.len();
     let (records, final_state) = forward_rollout(rollout)?;
 
-    let j0 = (objective.value)(final_state.q.as_slice(), final_state.v.as_slice());
-    let (gq, gv) = (objective.gradient)(final_state.q.as_slice(), final_state.v.as_slice());
-    assert_eq!(gq.len(), nq, "objective ∂g/∂q length");
-    assert_eq!(gv.len(), nv, "objective ∂g/∂v length");
-    let mut lam_q = DVec::from_slice(&gq);
-    let mut lam_v = DVec::from_slice(&gv);
+    let (mut j0, mut lam_q, mut lam_v) = (0.0, DVec::zeros(nq), DVec::zeros(nv));
+    if let Some(o) = objective {
+        j0 = (o.value)(final_state.q.as_slice(), final_state.v.as_slice());
+        let (gq, gv) = (o.gradient)(final_state.q.as_slice(), final_state.v.as_slice());
+        assert_eq!(gq.len(), nq, "objective ∂g/∂q length");
+        assert_eq!(gv.len(), nv, "objective ∂g/∂v length");
+        lam_q = DVec::from_slice(&gq);
+        lam_v = DVec::from_slice(&gv);
+    }
+    // State k of the rollout: records[k] holds the pre-step (q, v) of step k.
+    let state_at = |k: usize| -> (&[f64], &[f64]) {
+        if k < records.len() {
+            (records[k].q.as_slice(), records[k].v.as_slice())
+        } else {
+            (final_state.q.as_slice(), final_state.v.as_slice())
+        }
+    };
+    // ∂c_k/∂s_k into the costate of state k (which the sweep is holding).
+    let inject = |k: usize, lam_q: &mut DVec, lam_v: &mut DVec, j: &mut f64| {
+        if let Some(r) = running {
+            let (q, v) = state_at(k);
+            *j += (r.value)(k, q, v);
+            if let Some((gq, gv)) = (r.gradient)(k, q, v) {
+                assert_eq!(gq.len(), nq, "running ∂c/∂q length");
+                assert_eq!(gv.len(), nv, "running ∂c/∂v length");
+                for i in 0..nq {
+                    lam_q[i] += gq[i];
+                }
+                for i in 0..nv {
+                    lam_v[i] += gv[i];
+                }
+            }
+        }
+    };
 
     let mut d_ctrl = vec![DVec::zeros(nv); rollout.steps];
     let mut d_inertia = vec![[0.0f64; N_INERTIA_PARAMS]; nb];
@@ -1605,6 +1696,8 @@ pub fn convex_adjoint_gradient(
         .collect();
 
     for (t, rec) in records.iter().enumerate().rev() {
+        // The costate now belongs to state t + 1 (after this step).
+        inject(t + 1, &mut lam_q, &mut lam_v, &mut j0);
         // IFT sensitivity of this step's *recorded* solve. Cached, never
         // re-solved: warm starting makes a re-solve path-dependent.
         // Two ways to close the contact channel, and they differ in what they
@@ -2182,6 +2275,7 @@ pub fn convex_adjoint_gradient(
         lam_v = new_lam_v;
     }
 
+    inject(0, &mut lam_q, &mut lam_v, &mut j0);
     Ok(ConvexAdjointGradients {
         objective: j0,
         d_q0: lam_q,

@@ -72,8 +72,9 @@ pub use rollout::{
 // The unified adjoint through the convex contact solve — the same contact
 // model `phyz::Simulator::step_with_contacts` integrates forward.
 pub use contact_adjoint::{
-    ConvexAdjointError, ConvexAdjointGradients, ConvexContactRollout, convex_adjoint_gradient,
-    convex_rollout_objective, convex_rollout_objective_and_state,
+    ConvexAdjointError, ConvexAdjointGradients, ConvexContactRollout, RunningCost,
+    RunningGradientFn, RunningValueFn, convex_adjoint_gradient, convex_adjoint_gradient_with,
+    convex_rollout_objective, convex_rollout_objective_and_state, convex_rollout_objective_running,
 };
 
 use phyz_math::{DMat, DVec};
