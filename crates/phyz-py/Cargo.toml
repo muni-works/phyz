@@ -1,28 +1,28 @@
 [package]
 name = "phyz-py"
-version = "0.1.0"
+version = "0.4.1"
 edition = "2024"
-license = "MIT OR Apache-2.0"
-description = "Python bindings for phyz physics engine"
-# a pyo3 extension module shipped through PyPI, not crates.io
+license = "MIT"
+description = "Python bindings for the phyz differentiable rigid-body engine"
+repository = "https://github.com/ecto/phyz"
+# a pyo3 extension module shipped through PyPI as a wheel, not crates.io
 publish = false
 
-# Opt out of workspace
+# Opt out of the workspace: maturin builds this crate on its own.
 [workspace]
 
 [lib]
-name = "phyz"
+name = "_phyz"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.28", features = ["extension-module"] }
+# abi3-py39: one wheel per platform covers CPython 3.9 and every later minor.
+pyo3 = { version = "0.28", features = ["extension-module", "abi3-py39"] }
 numpy = "0.28"
 phyz = { path = "../phyz" }
-phyz-math = { path = "../phyz-math" }
-phyz-model = { path = "../phyz-model" }
-phyz-rigid = { path = "../phyz-rigid" }
-phyz-diff = { path = "../phyz-diff" }
 phyz-mjcf = { path = "../phyz-mjcf" }
+phyz-urdf = { path = "../phyz-urdf" }
 
-[build-dependencies]
-pyo3-build-config = "0.28"
+[profile.release]
+lto = "thin"
+codegen-units = 1

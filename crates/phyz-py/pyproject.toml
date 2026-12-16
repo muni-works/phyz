@@ -1,29 +1,32 @@
 [build-system]
-requires = ["maturin>=1.0,<2.0"]
+requires = ["maturin>=1.5,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "phyz"
-version = "0.1.0"
-description = "Multi-physics differentiable simulation engine"
+version = "0.4.1"
+description = "Differentiable rigid-body physics: MJCF/URDF loading, contact simulation and exact contact gradients"
 readme = "README.md"
-requires-python = ">=3.8"
-license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.9"
+license = { text = "MIT" }
 classifiers = [
     "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Scientific/Engineering :: Physics",
 ]
-dependencies = [
-    "numpy>=1.20",
-]
+dependencies = ["numpy>=1.21"]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=7.0",
-    "gymnasium>=0.28",
-    "jax[cpu]>=0.4",
-]
+gym = ["gymnasium>=0.29"]
+test = ["pytest>=7", "gymnasium>=0.29"]
+
+[project.urls]
+Homepage = "https://phyz.dev"
+Repository = "https://github.com/ecto/phyz"
 
 [tool.maturin]
+python-source = "python"
+module-name = "phyz._phyz"
 features = ["pyo3/extension-module"]
