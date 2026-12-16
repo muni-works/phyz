@@ -45,7 +45,8 @@ jobs:
         with:
           working-directory: crates/phyz-py
           command: sdist
-          args: --out dist
+          # dist/ is root-owned after the manylinux container build.
+          args: --out sdist
       # Install the wheel on a different Python minor than it was built with
       # (abi3 check) and run the binding tests against it.
       - uses: actions/setup-python@v5
@@ -61,4 +62,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.name }}
-          path: crates/phyz-py/dist/*
+          path: |
+            crates/phyz-py/dist/*
+            crates/phyz-py/sdist/*
