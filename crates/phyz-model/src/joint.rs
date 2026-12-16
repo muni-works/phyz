@@ -70,6 +70,9 @@ pub struct Joint {
     /// [`FrictionLossIntegration::Explicit`], the historical physics; see the
     /// enum for why [`FrictionLossIntegration::Implicit`] exists.
     pub friction_loss_integration: FrictionLossIntegration,
+    /// How the step integrates the soft joint-limit force. Defaults to
+    /// [`LimitIntegration::Explicit`], the historical physics.
+    pub limit_integration: LimitIntegration,
     /// Name of the joint in the source file (empty if unnamed).
     pub name: String,
 }
@@ -111,6 +114,37 @@ pub enum FrictionLossIntegration {
     Implicit,
 }
 
+/// Integration scheme for the soft joint-limit spring-damper
+/// ([`Joint::limit_force`]).
+///
+/// **Explicit** applies `k·depth + d·inward_speed` at the start-of-step state.
+/// An explicit damper is stable only for `dt·d/M < 2`, and an explicit spring
+/// only for `dt·√(k/M) < 2`. With the defaults (`k = 1000`, `d = 60`) a light
+/// joint — a head pitch or an elbow with millirad armature, `M ≈ 1e-3` —
+/// breaks the damper bound by 30–60× at `dt = 1 ms`: every pass through the
+/// limit multiplies the joint speed (~4× per crossing on the Booster K1's
+/// head), and the model diverges to NaN within a few hundred milliseconds of
+/// its first limit contact. That is why the vendor K1 MJCF diverged in every
+/// scene (`docs/contact-speed.md`, `docs/mujoco-parity.md`).
+///
+/// **Implicit** keeps the explicit force and, while the joint is past its
+/// limit, adds `dt·d + dt²·k` to the joint's diagonal in ABA — the
+/// linearly-implicit Euler solve of the same spring-damper, exactly as
+/// `dt·damping` already is for viscous damping. Unconditionally stable.
+/// MuJoCo treats limits as implicit (soft) constraints, so `phyz-mjcf`
+/// selects this mode for every joint it builds.
+///
+/// CPU only (`phyz_rigid::aba`): `phyz-gpu` and `phyz-diff`'s generic step
+/// implement `Explicit` (the generic step carries no limit force at all).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LimitIntegration {
+    /// Force evaluated at the start-of-step state (historical default).
+    #[default]
+    Explicit,
+    /// `dt·d + dt²·k` moved onto the ABA diagonal while the limit is violated.
+    Implicit,
+}
+
 impl Default for Joint {
     fn default() -> Self {
         Self {
@@ -128,6 +162,7 @@ impl Default for Joint {
             effort_limit: None,
             velocity_limit: None,
             friction_loss_integration: FrictionLossIntegration::Explicit,
+            limit_integration: LimitIntegration::Explicit,
             name: String::new(),
         }
     }
@@ -248,6 +283,17 @@ impl Joint {
         // moving into the limit, i.e. when qd opposes `sign`.
         let inward_speed = (-sign * qd).max(0.0);
         sign * (self.limit_stiffness * depth + self.limit_damping * inward_speed)
+    }
+
+    /// The implicit limit term `dt·d + dt²·k` for a single-DOF joint at `q`,
+    /// or `None` when the joint is [`LimitIntegration::Explicit`] or inside
+    /// its range. See [`LimitIntegration`].
+    pub fn implicit_limit_diag(&self, q: f64, dt: f64) -> Option<f64> {
+        if self.limit_integration != LimitIntegration::Implicit {
+            return None;
+        }
+        self.limit_violation(q)?;
+        Some(dt * self.limit_damping + dt * dt * self.limit_stiffness)
     }
 
     /// Limit violation at position `q`, as `(depth, restoring_direction)`.

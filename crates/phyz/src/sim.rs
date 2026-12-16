@@ -381,6 +381,18 @@ impl Simulator {
             state.v = &free_qd + &asm.velocity_delta(&solution.impulses);
         }
 
+        // Equality constraints (MJCF `<equality>`): project the post-contact
+        // velocity onto the constraint tangent, with the position residual
+        // relaxed over each constraint's time constant. Sequential with the
+        // contact solve rather than inside it. A model without equalities
+        // skips this entirely, so its bits are unchanged.
+        if !model.equalities.is_empty() {
+            let (set, timeconsts) = phyz_loop::LoopConstraintSet::from_model(model);
+            let cfg = phyz_loop::LoopSolverConfig::for_model(model);
+            state.v =
+                phyz_loop::project_velocity_soft(model, state, &set, &timeconsts, &state.v, &cfg);
+        }
+
         // Into the frame the step ends in, exactly.
         rotate_free_joint_velocities(model, v_before.as_slice(), state.v.as_mut_slice(), dt);
 

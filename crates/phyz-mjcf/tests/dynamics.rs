@@ -58,6 +58,7 @@ fn geared_actuator_clamps_to_ctrlrange() {
 fn joint_attributes_reach_the_model() {
     let mjcf = r#"
     <mujoco>
+        <compiler angle="radian"/>
         <worldbody>
             <body name="link1" pos="0 0 0">
                 <inertial mass="1.0" diaginertia="0.1 0.1 0.1"/>

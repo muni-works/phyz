@@ -126,6 +126,8 @@ pub fn aba_with_external_forces(
     // passive joint terms (damping, spring, dry friction, soft limits).
     let qfrc = crate::actuation::generalized_forces(model, state);
     let armature = crate::actuation::armature_diag(model);
+    // Opt-in implicit actuator velocity feedback (MJCF implicit integrators).
+    let implicit_act = model.implicit_actuator_diag();
 
     // Per-body storage
     let mut x_tree = vec![SpatialTransform::identity(); nb];
@@ -209,6 +211,16 @@ pub fn aba_with_external_forces(
             // Opt-in only: an `Explicit` joint skips this entirely (not `+ 0.0`),
             // so the default path is bit-for-bit the pre-opt-in expression.
             if let Some(c) = implicit_friction(model, joint, state.v[v_idx]) {
+                d_i += c;
+            }
+            if let Some(d) = &implicit_act {
+                d_i += d[v_idx];
+            }
+            // Opt-in, same discipline: skipped entirely unless the joint is
+            // `LimitIntegration::Implicit` and past its range.
+            if let Some(c) =
+                joint.implicit_limit_diag(state.q[model.q_offsets[body.joint_idx]], model.dt)
+            {
                 d_i += c;
             }
 
@@ -318,6 +330,16 @@ pub fn aba_with_external_forces(
             // Opt-in only: an `Explicit` joint skips this entirely (not `+ 0.0`),
             // so the default path is bit-for-bit the pre-opt-in expression.
             if let Some(c) = implicit_friction(model, joint, state.v[v_idx]) {
+                d_i += c;
+            }
+            if let Some(d) = &implicit_act {
+                d_i += d[v_idx];
+            }
+            // Opt-in, same discipline: skipped entirely unless the joint is
+            // `LimitIntegration::Implicit` and past its range.
+            if let Some(c) =
+                joint.implicit_limit_diag(state.q[model.q_offsets[body.joint_idx]], model.dt)
+            {
                 d_i += c;
             }
 
