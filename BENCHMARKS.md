@@ -21,8 +21,8 @@ make bench
 | Claim | Verdict |
 |---|---|
 | Fast single-sim rigid body dynamics | **Holds.** 4.1 M steps/s on a pendulum, 229 k on a 14-DOF ant; marginally faster than Rapier (1.0–1.1×) on reduced-coordinate chains at matched precision. |
-| GPU-accelerated batch simulation | **Holds above batch ~128.** 36× a CPU thread at batch 4096. Below batch 128 the GPU path is *slower* than one CPU core — at batch 1 it is 100× slower. |
-| "Thousands of parallel environments" | **Holds.** 16 384 environments run at 7.8 M env-steps/s. Throughput plateaus after ~4096. |
+| GPU-accelerated batch simulation | **Holds above batch ~128** — for a 14-DOF ant with **no contact**, physics only, on an Apple M4 Max (wgpu/Metal). 36× a CPU thread at batch 4096. Below batch 128 the GPU path is *slower* than one CPU core — at batch 1 it is 100× slower. |
+| "Thousands of parallel environments" | **Holds** (same scene: ant, no contact, M4 Max). 16 384 environments run at 7.8 M env-steps/s. A humanoid with contact is a different number: K1 with ground contact and full self-collision, policy on device, runs 23.4 k env-steps/s on an RTX 3090 and 5.9 k on Metal ([`docs/gpu-humanoid-bench.md`](docs/gpu-humanoid-bench.md)). Throughput plateaus after ~4096. |
 | Contact / collision performance | **Loses badly.** Rapier is ~26× faster on an 8-box stack. |
 | "Analytical derivatives for free" | **Not free; not the same class as finite differences either.** A gradient rollout costs 6–9× a forward rollout per DOF, and that ratio is flat in parameter count — 160 parameters at one DOF costs 9.1×, against 6.5× for 10 parameters. So it beats finite differences by a margin that grows with parameter count (3.0× at 10 parameters, 18.4× at 80, measured) and loses to textbook reverse mode's small constant. "Free" is wrong; "the same scaling as finite differences", which this table said until the `adjoint scaling` suite tested it, was also wrong. |
 | Numerical quality | **Holds.** Energy error falls as O(dt) exactly as a symplectic integrator should, on both a simple and a chaotic scene. |
@@ -322,7 +322,8 @@ and that is the finding. See discussion below.
 > Re-run with `make bench-gpu` on an idle machine.
 
 Figures from an earlier run on the same hardware, kept here as **indicative
-only** because they are not from the run above:
+only** because they are not from the run above. Scene: ant (14 DOF), **no
+contact**, physics only, Apple M4 Max, wgpu/Metal:
 
 | Batch | Env-steps/s | vs 1 CPU thread |
 |---|---|---|
@@ -375,7 +376,9 @@ number: 229× real time at a 1 ms timestep.
 
 **Batched GPU rollouts, at scale.** Above batch ~128 the GPU path pulls away,
 reaching ~36× a CPU thread at batch 4096 and 7.8 M environment-steps/s at
-16 384 environments. "Thousands of parallel environments" is substantiated.
+16 384 environments — for the ant with no contact on an M4 Max. With a
+humanoid, contact and self-collision the number is three orders of magnitude
+lower (see `docs/gpu-humanoid-bench.md`). "Thousands of parallel environments" is substantiated.
 
 ### Where phyz loses
 

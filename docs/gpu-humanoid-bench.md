@@ -109,4 +109,110 @@ Isaac pays for rough terrain and ray casts we don't. Our policy is smaller.
 
 ## Results
 
-*(appended after the runs)*
+Run 2026-12-16 at `0c144fe`, `examples/humanoid_collect_bench` (scene as
+above; 1 warm-up rollout, then 3 timed rollouts on CUDA, 2 on Metal). Unit:
+env-steps/s = control steps × envs / wall time.
+
+**Load.** mew: GPU 0 % utilisation from other jobs before every run; 6.4 GB
+held by other resident processes (tang-llm, broca, sunshine, a python job, a
+cargo test binary); host load average 23–30 on 24 cores — the CPU is
+contended, which hurts the host-loop arm most. The "100 %" samples logged
+after each run are our own process's tail. Metal: an Apple M-series laptop, no
+other GPU work.
+
+### Collection only
+
+| arm | contact | RTX 3090 (CUDA) | Metal (wgpu) |
+|---|---|---:|---:|
+| host-loop (*before*) | ground + 174 self pairs | 9,175 | 3,088 |
+| host-loop (*before*) | ground only | 12,061 | 3,336 |
+| device-resident (*after*) | ground + 174 self pairs | **23,394** | **5,886** |
+| device-resident (*after*) | ground only | 57,262 | 6,991 |
+
+Device-resident over host-loop: 2.5× (self-collision on) and 4.7× (off) on
+the 3090; 1.9× and 2.1× on Metal. Self-collision costs 2.45× on the 3090
+(175 vs 72 ms per control period) and 1.19× on Metal.
+
+The host-loop arm's episode counts read 0 because its task state lives on the
+host; the device arm finished 3,533 episodes (self-collision on) in the timed
+window, mean return 73.
+
+### Collection + update (3090)
+
+`examples/cuda_train`, `TrainPipeline`, a batch of 98,304 samples (4096 × 24),
+hidden 256, minibatch 4096: **0.451 s per epoch** (24 minibatches, 18.8 ms
+each) + 0.020 s upload. Its obs width is 55 against this task's 75, so the
+time is slightly low for this task. Added to the device collection
+(98,304 / 23,394 = 4.20 s):
+
+| update | env-steps/s |
+|---|---:|
+| 1 epoch | **21.0k** |
+| 5 epochs (rsl_rl's setting; arithmetic, not run end to end) | 15.2k |
+
+These are sums of separately timed stages, not one loop. GAE and the critic
+pass are not on device yet; the learner reads the rollout back once per
+rollout.
+
+### Predictions vs measured
+
+| prediction | measured | |
+|---|---|---|
+| host-loop, 3090: 20–60k | 9.2k | miss (low) |
+| device, 3090: 150–400k | 23.4k | **miss by 6×** |
+| self-collision cost: 1.3–2× | 2.45× (3090) | miss (high) |
+| collection + update, 3090: 100–250k | 21.0k | miss by 5× |
+| Metal device: 40–120k | 5.9k | miss by 7× |
+
+All five missed, low. The device-resident arm is below Isaac's 94k, as the
+pre-registration said it would be reported.
+
+### The gap to Isaac, and why
+
+Against Isaac Lab's 82k (with training, RTX 4090): **21.0k, 3.9× behind**, on
+a GPU that is roughly 1.6–2× slower, paying for 174 self-collision pairs Isaac
+turns off. Ground contact only, collection only: 57.3k against Isaac's 94k
+stepping number, 1.6× behind.
+
+Where the time goes, from the diagnostic runs below (3090, not scored):
+
+1. **Physics is ~97 % of a period.** The task pass (observe, 2×256 MLP,
+   sample, reward, reset) is 4.2 ms of 175 ms (2×64 policy: 1.6 ms).
+2. **More physics steps per control step.** dt 2 ms × 10 against Isaac's
+   5 ms × 4: 2.5× the steps per simulated second. In physics steps/s the
+   device arm is 234k (self-collision on) and 573k (off), against Isaac's
+   ~376k (94k × 4).
+3. **The sweep loop.** Each step is 16 sweeps of [contact, ABA] — 33 serial
+   passes over the 24-body tree, one thread per world — and the 174-pair SAT
+   narrow phase is re-run in every sweep, not cached per step. With
+   `PHYZ_CONTACT_SWEEPS=4` the same scene runs at 81.1k env-steps/s
+   (3.5×). That is a physics change, not validated here, so it is not a
+   result.
+4. **One thread per world.** 4096 worlds is 4096 threads, too few to hide
+   latency on an 82-SM 3090. Per-world serial depth, not arithmetic, bounds
+   the step. That is also why Metal is flat from 256 to 4096 worlds
+   (~50 ms per physics step either way).
+
+The cheap wins, in order: cache the pair narrow phase once per step instead
+of per sweep; fewer sweeps where a task's ruler allows it; split a world
+across a warp (bodies or pairs per lane).
+
+### Diagnostics (not scored)
+
+| run (3090, 4096 envs, self-collision on) | env-steps/s | ms/period |
+|---|---:|---:|
+| task pass only (DEC 0), 2×256 | 965,921 | 4.24 |
+| task pass only (DEC 0), 2×64 | 2,633,927 | 1.56 |
+| `PHYZ_CONTACT_SWEEPS=4` | 81,118 | 50.5 |
+
+### Contact parity
+
+`tests/body_contact_parity.rs`, against `phyz_contact::find_contacts`,
+identical on host CUDA C and wgpu/Metal:
+
+- capsule humanoid (sphere/capsule pairs): 1019/1019 within tolerance (worst
+  depth 1.3 µm, worst normal 0.56°).
+- K1 box-box: 43/45.
+- K1 cylinder pairs (not gated): 659/809 on CUDA C, 634/793 on wgpu.
+- Resting stacks (box on box, sphere on box): mean normal force 9.810 N
+  against 9.81 N weight.

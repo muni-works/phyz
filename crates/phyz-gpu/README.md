@@ -78,6 +78,21 @@ nothing.
 Use `with_device_queue` to share an existing `wgpu::Device`/`Queue` with the
 rest of your application instead of creating a private one.
 
+## Throughput
+
+Every number carries its scene, contact setting and hardware; a number without
+them is not comparable to anything.
+
+| scene | contact | hardware | env-steps/s |
+|---|---|---|---:|
+| K1 humanoid, 50 Hz control, 2×256 policy on device (`examples/humanoid_collect_bench`) | ground + 174 self-collision pairs | RTX 3090 (CUDA) | 23.4 k |
+| same | ground only | RTX 3090 (CUDA) | 57.3 k |
+| same | ground + 174 self-collision pairs | Apple M-series (wgpu/Metal) | 5.9 k |
+| ant, physics only, no policy | **none** | Apple M4 Max (wgpu/Metal) | 7.8 M |
+
+The humanoid protocol, the comparison with Isaac Lab and MuJoCo Playground, and
+why it is slower are in [`docs/gpu-humanoid-bench.md`](../../docs/gpu-humanoid-bench.md).
+
 ## Precision
 
 The compute kernels are **f32**. Agreement with the f64 CPU path is typically

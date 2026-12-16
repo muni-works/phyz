@@ -2,12 +2,20 @@
 
 Status: **implemented, gated behind `phyz-gpu/cuda`**; verified on the host
 against the CPU reference and against the WGSL kernels, and on an RTX PRO
-6000 (Blackwell) pod: ant, 4096 worlds × 500 steps, 5.06e7 env-steps/s,
-404× a CPU thread, parity 2.7e-5 (2026-08-18). The unified contact model —
+6000 (Blackwell) pod (2026-08-18). The unified contact model —
 heightfield terrain, the body-attached finite face (`BodyPlane`), Coulomb
 friction and box manifolds, the velocity-level impulse solve with sweeps,
-passive joint springs and armature — is ported too, and held to the WGSL
+body-body (self-collision) pairs, passive joint springs and armature — is
+ported too, and held to the WGSL
 kernel-for-kernel in `tests/cuda_vs_cpu.rs::suite_unified_contact`.
+
+> **Throughput numbers.** The figure this page used to lead with — 5.06e7
+> env-steps/s — was an ant (9 bodies) with **no contact**, physics only, on an
+> RTX PRO 6000. It is retired as a headline: it says nothing about a humanoid
+> with contact. The like-for-like humanoid number (K1, full self-collision,
+> ground contact, 50 Hz control, policy on device) is in
+> [`docs/gpu-humanoid-bench.md`](../gpu-humanoid-bench.md); every number on
+> this page says its scene, contact on/off and hardware.
 
 ---
 
@@ -152,18 +160,18 @@ that) and `libnvrtc.so` on the loader path (it ships with the CUDA runtime in
 every `nvidia/cuda:*-devel` and `*-runtime` image; if the image is `-base`,
 `apt install cuda-nvrtc-12-8` or point `LD_LIBRARY_PATH` at it).
 
-Measured so far, ant.xml (9 bodies, nv 14), 4096 worlds × 500 steps:
+Measured so far, ant.xml (9 bodies, nv 14), **no contact**, 4096 worlds × 500
+steps, physics only (no policy):
 
 | path | env-steps/s | vs CPU (1 thread, f64) |
 | --- | ---: | ---: |
 | CPU `phyz-rigid` ABA, 1 thread, f64 (Apple M-series) | 2.7e5 | 1× |
 | CUDA C kernels compiled as host C++, 1 thread, f32 | 8.7e5 | 3.2× |
 | wgpu / Metal on the same laptop | 4.9e6 | 18× |
-| **CUDA on an NVIDIA device** | **not yet measured** | — |
+| CUDA, RTX PRO 6000 (Blackwell), **no contact** (2026-08-18) | 5.06e7 | 404× (vs a CPU thread on the pod) |
 
 Parity on the host-kernel run: max |q_kernel − q_cpu| = 2.7e-5 after 500
-steps across 8 worlds. The device number and the device parity line are the
-first thing to fill in on the pod; the example prints both.
+steps across 8 worlds; on the device, 2.7e-5 as well.
 
 ## 6. What remains
 
@@ -178,15 +186,12 @@ Not ported, deliberately:
   `INTEGRATE_SIMPLE`) — subsumed by the general kernels.
 * `sparse.rs` / `sparse_shaders.rs` — the sparse LTL path is a separate
   experiment and not on the RL hot path.
-* **The `claude/unify-contact` branch's contact work** (heightfield terrain,
-  body-attached plane, impulse solve, armature on device, `BODY_STRIDE` 36,
-  `enable_contact_terrain` / `BodyPlane`) — that is what `ipse-sim`'s
-  `k1_rl_skate_gpu` currently calls, and it is not on `main`. When it merges,
-  the CUDA port needs: the ABA changes (armature, joint spring terms), the
-  new body-table layout, and the terrain/impulse contact kernel. The backend
-  seam is unaffected — it is kernel text plus one new launch. Until then the
-  CUDA path runs the `main` API, which `ipse-sim` would use through the same
-  calls it makes today minus `enable_contact_terrain`.
+
+Since ported (this list was written before them): the unified contact work
+(heightfield terrain, body-attached plane, impulse solve, armature, the
+`BODY_STRIDE` 36 body table), body-body self-collision pairs
+(`enable_body_contact`), and the locomotion task pass (`enable_loco`,
+observation → policy → reward → reset on device; `crate::loco`).
 
 `ipse-sim` wiring: `rl_gpu::GpuCollector` holds a `GpuBatchSimulator`; the
 CUDA type has the same methods (with `&mut self` where wgpu takes `&self`),
