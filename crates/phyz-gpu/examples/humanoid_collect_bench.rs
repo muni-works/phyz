@@ -142,7 +142,8 @@ fn run(sim: &mut dyn Sim, model: &Model, spec: &LocoSpec, w: &[f32], s0: &State)
     let secs = timed(sim, rollouts);
     let steps = (rollouts * t_len * n) as f64;
     let ws = sim.ws();
-    let (eps, mean_ret) = phyz_gpu::loco::episode_stats(&ws, spec.n_act());
+    let (eps, total) = phyz_gpu::loco::episode_stats(&ws, spec.n_act());
+    let mean_ret = total / eps.max(1.0);
     println!(
         "arm {arm} N {n} T {t_len} DEC {dec}: {:.0} env-steps/s ({:.0} physics steps/s), \
          {:.2} ms/period, {eps} episodes, mean return {mean_ret:.2}",
