@@ -41,6 +41,7 @@ fn place(state: &mut State, body: usize, pos: Vec3) {
 /// collide when those offset shapes overlap — and must not when only the link
 /// origins would.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn offset_shapes_collide_where_the_shapes_are() {
     // Two independent free bodies, so nothing is structurally adjacent.
     let mut model = ModelBuilder::new()
@@ -87,6 +88,7 @@ fn offset_shapes_collide_where_the_shapes_are() {
 /// A parent and its child overlap at the joint by construction. That is not a
 /// contact.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn a_joint_is_not_a_collision() {
     let mut model = ModelBuilder::new()
         .add_free_body("root", -1, SpatialTransform::identity(), inertia())
@@ -111,6 +113,7 @@ fn a_joint_is_not_a_collision() {
 /// Bodies made rigid by a chain of fixed joints are one physical part. `a` and
 /// `c` are not parent and child, so only the weld rule excludes them.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn a_fixed_joint_chain_is_one_part() {
     let mut model = ModelBuilder::new()
         .add_free_body("a", -1, SpatialTransform::identity(), inertia())
@@ -142,6 +145,7 @@ fn a_fixed_joint_chain_is_one_part() {
 /// modelling artifact no rule derived from the tree can distinguish from a
 /// real touch.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn an_explicit_exclusion_is_honoured() {
     let mut model = ModelBuilder::new()
         .add_free_body("a", -1, SpatialTransform::identity(), inertia())
@@ -243,6 +247,7 @@ fn one_body_does_not_collide_with_itself() {
 /// A body with a non-finite transform contributes nothing rather than a
 /// contact with a NaN normal.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn a_poisoned_transform_produces_no_contact() {
     let mut model = ModelBuilder::new()
         .add_free_body("a", -1, SpatialTransform::identity(), inertia())
@@ -277,6 +282,7 @@ fn a_poisoned_transform_produces_no_contact() {
 /// upright. The contact then never resolved — penetration grew monotonically
 /// for dozens of steps and then discharged as a 65 000 rad/s² impulse.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn contacts_do_not_depend_on_the_orientation_of_the_world() {
     let mut model = ModelBuilder::new()
         .add_free_body("a", -1, SpatialTransform::identity(), inertia())

@@ -14,6 +14,7 @@ use phyz_quantum::hypercubic::{
 };
 use phyz_regge::complex::SimplicialComplex;
 
+#[allow(clippy::needless_range_loop)]
 fn main() {
     eprintln!("=== Spectral Gap Analysis: Simplicial vs Hypercubic ===\n");
 

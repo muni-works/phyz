@@ -494,6 +494,7 @@ fn free_joint_quaternion_stays_unit() {
 /// than all 90: the FD oracle costs two full rollouts per channel, and the
 /// sample already covers the free-base body, a mid-chain hip and a leaf ankle.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn ant_free_base_inertia_gradient_matches_fd() {
     const STEPS: usize = 200;
     const GATE: f64 = 1e-5;
@@ -612,6 +613,7 @@ fn ant_free_base_inertia_gradient_matches_fd() {
 /// of the four bottom vertices, and the top face plus both tangential axes are
 /// structurally dead (no rotation develops, no friction in the model).
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn free_box_on_plane_vertex_gradient_matches_fd() {
     const DT: f64 = 1e-3;
     const STEPS: usize = 800;

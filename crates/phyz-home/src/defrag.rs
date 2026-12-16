@@ -33,6 +33,7 @@ impl DefragRenderer {
     /// - `submitted`: total result rows submitted across all contributors
     /// - `consensus`: work units with verified consensus (status='complete')
     /// - `partial`: work units with results but no consensus yet
+    #[allow(clippy::needless_range_loop)]
     pub fn render(&mut self, total: usize, submitted: usize, consensus: usize, partial: usize) {
         if total == 0 {
             return;

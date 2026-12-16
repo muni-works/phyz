@@ -220,6 +220,7 @@ fn pendulum_inertia_gradient_matches_fd() {
 /// inertia across the joint. All 20 π-scalars gated against central FD —
 /// this is the gate the single-body pendulum cannot provide.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn two_link_chain_inertia_gradient_matches_fd() {
     const DT: f64 = 1e-3;
     const STEPS: usize = 250;
@@ -379,6 +380,7 @@ fn adjoint_is_deterministic() {
 /// per bottom vertex; and vertices that never touch (top face) or move
 /// tangentially (x, y — no rotation, no friction) contribute exactly zero.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn box_on_plane_vertex_gradient_matches_fd() {
     const DT: f64 = 1e-3;
     const STEPS: usize = 800;

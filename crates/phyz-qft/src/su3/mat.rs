@@ -231,6 +231,7 @@ impl Su3 {
     }
 
     /// Anti-Hermitian traceless part: `(M − M†)/2 − Tr(M − M†)/6 · 1`.
+    #[allow(clippy::needless_range_loop)]
     pub fn traceless_antihermitian(&self) -> Self {
         let mut r = Self::ZERO;
         for i in 0..3 {

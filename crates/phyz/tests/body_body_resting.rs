@@ -23,6 +23,7 @@ use phyz_model::{Geometry, ModelBuilder};
 const HALF: f64 = 0.1;
 
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn a_box_dropped_on_a_box_rests_on_top_of_it() {
     let inertia = SpatialInertia::new(1.0, Vec3::zeros(), Mat3::identity() * 0.01);
     let mut model = ModelBuilder::new()
@@ -78,6 +79,7 @@ fn a_box_dropped_on_a_box_rests_on_top_of_it() {
 /// construction: the reaction the welded body absorbs is the upper body's
 /// weight.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn the_resting_contact_carries_exactly_the_weight() {
     let mass = 2.5;
     let inertia = SpatialInertia::new(mass, Vec3::zeros(), Mat3::identity() * 0.01);

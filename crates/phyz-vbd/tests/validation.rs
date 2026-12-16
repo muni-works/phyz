@@ -581,6 +581,7 @@ fn stable_at_a_timestep_where_explicit_explodes() {
 /// clamp the local solve takes an uphill step through a near-singular block;
 /// with it, the configuration stays bounded and the energy does not grow.
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn indefinite_hessian_guard_keeps_a_compressed_chain_bounded() {
     // Four vertices in a line, with springs whose rest length is four times
     // their actual spacing: every spring is deeply compressed, every interior
