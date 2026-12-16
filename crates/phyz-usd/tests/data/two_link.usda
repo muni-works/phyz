@@ -1,0 +1,102 @@
+#usda 1.0
+(
+    defaultPrim = "robot"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+# Isaac Lab style: rigid bodies are flat siblings carrying world transforms;
+# the tree comes from the joints. Joint frames are rotated (90° about Z) so the
+# revolute "X" axis is world +Y, which exercises localRot0/1.
+
+def PhysicsScene "physicsScene"
+{
+    vector3f physics:gravityDirection = (0, 0, -1)
+    float physics:gravityMagnitude = 9.81
+}
+
+def Xform "robot"
+{
+    def Xform "base" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysicsArticulationRootAPI"]
+    )
+    {
+        float physics:mass = 2
+        point3f physics:centerOfMass = (0, 0, 0)
+        float3 physics:diagonalInertia = (0.02, 0.03, 0.04)
+        double3 xformOp:translate = (0, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cube "collision" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            double size = 0.2
+        }
+    }
+
+    def Xform "link1" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 1
+        point3f physics:centerOfMass = (0.1, 0, 0)
+        float3 physics:diagonalInertia = (0.01, 0.02, 0.03)
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0.2, 0, 1, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+
+        def Capsule "collision" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            uniform token axis = "X"
+            double radius = 0.03
+            double height = 0.14
+            double3 xformOp:translate = (0.1, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+
+    def Xform "link2" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        float physics:mass = 0.5
+        point3f physics:centerOfMass = (0.05, 0.02, 0)
+        float3 physics:diagonalInertia = (0.004, 0.005, 0.006)
+        quatf physics:principalAxes = (0.9238795, 0, 0, 0.3826834)
+        double3 xformOp:translate = (0.4, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def "joints"
+    {
+        def PhysicsRevoluteJoint "shoulder" (
+            prepend apiSchemas = ["PhysicsDriveAPI:angular"]
+        )
+        {
+            rel physics:body0 = </robot/base>
+            rel physics:body1 = </robot/link1>
+            uniform token physics:axis = "X"
+            point3f physics:localPos0 = (0.2, 0, 0)
+            point3f physics:localPos1 = (0, 0, 0)
+            quatf physics:localRot0 = (0.7071068, 0, 0, 0.7071068)
+            quatf physics:localRot1 = (0.7071068, 0, 0, 0.7071068)
+            float physics:lowerLimit = -90
+            float physics:upperLimit = 45
+            float drive:angular:physics:stiffness = 10
+            float drive:angular:physics:damping = 1
+        }
+
+        def PhysicsRevoluteJoint "elbow"
+        {
+            rel physics:body0 = </robot/link1>
+            rel physics:body1 = </robot/link2>
+            uniform token physics:axis = "Z"
+            point3f physics:localPos0 = (0.2, 0, 0)
+            point3f physics:localPos1 = (0, 0, 0)
+            quatf physics:localRot0 = (1, 0, 0, 0)
+            quatf physics:localRot1 = (1, 0, 0, 0)
+        }
+    }
+}
