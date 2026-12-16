@@ -321,7 +321,13 @@ fn box_tipping_on_an_edge() {
     // Balanced on the +x/-z edge: for a pitch theta the lowest corner sits at
     // -HALF*(cos+sin), so this rests exactly on the ground.
     let theta: f64 = 0.7;
-    let z = HALF * (theta.cos() + theta.sin());
+    // 1 µm into the ground, not exactly on it: at z = HALF (cos + sin) the
+    // depth comes out at −3e-17, one rounding error *out* of contact, and the
+    // FD below (h = 1e-7) would straddle the `depth.max(0)` kink and average
+    // its two sides, which no analytic derivative at the actual primal
+    // reports (the reverse-mode adjoint gave the exact one-sided value and
+    // failed this gate by 2.4e-3).
+    let z = HALF * (theta.cos() + theta.sin()) - 1e-6;
     let case = Case {
         name: "box_tipping",
         model: box_model(Vec3::new(0.0, 0.0, -GRAVITY)),
