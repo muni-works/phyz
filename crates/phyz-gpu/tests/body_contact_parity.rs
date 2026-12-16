@@ -100,6 +100,28 @@ impl Sim for HostBatchSimulator {
         self.readback_states()
     }
 }
+#[cfg(feature = "cuda")]
+impl Sim for phyz_gpu::CudaBatchSimulator {
+    fn impulse(&mut self, g: f64, mu: f64, gains: &[BodyContactGains]) {
+        self.enable_contact_impulse(g, mu, gains, &[], None)
+            .unwrap();
+    }
+    fn pairs(&mut self, p: &[phyz_gpu::ShapePair]) {
+        self.enable_body_contact(p).unwrap()
+    }
+    fn load(&mut self, s: &[State]) {
+        self.load_states(s)
+    }
+    fn step1(&mut self) {
+        self.step()
+    }
+    fn pc(&self) -> Vec<Vec<phyz_gpu::PairContact>> {
+        self.readback_pair_contacts().unwrap()
+    }
+    fn states(&self) -> Vec<State> {
+        self.readback_states()
+    }
+}
 impl Sim for GpuBatchSimulator {
     fn impulse(&mut self, g: f64, mu: f64, gains: &[BodyContactGains]) {
         self.enable_contact_impulse(g, mu, gains, &[], None)
@@ -122,8 +144,8 @@ impl Sim for GpuBatchSimulator {
     }
 }
 
-/// Each available backend: the host-compiled CUDA C (with `cuda-host`) and
-/// wgpu (when an adapter exists).
+/// Each available backend: the host-compiled CUDA C (with `cuda-host`), the
+/// CUDA device (with `cuda`, when one exists) and wgpu (when an adapter exists).
 fn backends(model: &Model, n: usize) -> Vec<(&'static str, Box<dyn Sim>)> {
     let mut v: Vec<(&'static str, Box<dyn Sim>)> = Vec::new();
     #[cfg(feature = "cuda-host")]
@@ -131,6 +153,11 @@ fn backends(model: &Model, n: usize) -> Vec<(&'static str, Box<dyn Sim>)> {
         "cuda-host",
         Box::new(HostBatchSimulator::new(model.clone(), n).unwrap()),
     ));
+    #[cfg(feature = "cuda")]
+    match phyz_gpu::CudaBatchSimulator::new(model.clone(), n) {
+        Ok(s) => v.push(("cuda", Box::new(s))),
+        Err(e) => eprintln!("cuda device unavailable: {e}"),
+    }
     match GpuBatchSimulator::new(model.clone(), n) {
         Ok(s) => v.push(("wgpu", Box::new(s))),
         Err(e) => eprintln!("wgpu unavailable: {e}"),

@@ -242,6 +242,28 @@ fn main() -> Result<(), String> {
     let map = k1::k1_map(&model);
     let s0 = k1::k1_state(&model, &map);
     let mut spec = LocoSpec::for_free_base(&model, s0.q.as_slice(), h)?;
+    // The vendor gain tables are in `k1::JOINTS` order and the task's DOFs
+    // come out in model order: put the task in vendor order, or the gains
+    // land on the wrong joints.
+    spec.q_idx = map.q.to_vec();
+    spec.v_idx = map.v.to_vec();
+    spec.q_ref = spec.q_idx.iter().map(|&i| s0.q[i]).collect();
+    assert_eq!(
+        spec.q_idx,
+        map.q.to_vec(),
+        "task DOF order != vendor joint order"
+    );
+    assert_eq!(
+        spec.v_idx,
+        map.v.to_vec(),
+        "task DOF order != vendor joint order"
+    );
+    let z0 = spec.base_z_offset + s0.q[spec.base_q + 5];
+    assert!(
+        (z0 - k1::TRUNK_Z).abs() < 1e-6,
+        "trunk z {z0} != {}",
+        k1::TRUNK_Z
+    );
     spec.horizon = env("T", 24);
     spec.term_height = 0.45; // pre-registered: trunk z < 0.45 m or tilt > 60° (term_up 0.5)
     let weights = spec.init_weights(3, -1.0);

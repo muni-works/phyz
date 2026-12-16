@@ -69,6 +69,31 @@ impl Sim for phyz_gpu::HostBatchSimulator {
     }
 }
 
+#[cfg(feature = "cuda")]
+impl Sim for phyz_gpu::CudaBatchSimulator {
+    fn load(&mut self, s: &[State]) {
+        self.load_states(s)
+    }
+    fn states(&self) -> Vec<State> {
+        self.readback_states()
+    }
+    fn ws(&self) -> Vec<f32> {
+        self.readback_loco_state().unwrap()
+    }
+    fn rollout(&self) -> Vec<f32> {
+        self.readback_rollout().unwrap()
+    }
+    fn targets(&self) -> Vec<f32> {
+        self.readback_targets().unwrap()
+    }
+    fn period(&mut self, dec: usize) {
+        self.loco_period(dec).unwrap()
+    }
+    fn close(&mut self) {
+        self.loco_close().unwrap()
+    }
+}
+
 impl Sim for phyz_gpu::GpuBatchSimulator {
     fn load(&mut self, s: &[State]) {
         self.load_states(s)
@@ -206,6 +231,26 @@ fn host_cuda_loco_matches_reference() {
         s.enable_loco(spec.clone(), w, 11).unwrap();
     });
     check("cuda-host", &mut sim, &model, &spec, &task, 16);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_device_loco_matches_reference() {
+    let model = humanoid();
+    let sim = match phyz_gpu::CudaBatchSimulator::new(model.clone(), 16) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("no CUDA device ({e}); skipping");
+            return;
+        }
+    };
+    let (mut sim, spec, task) = setup(sim, &model, |s, spec, w| {
+        let n = spec.n_act();
+        s.enable_pd_control(&spec.pd_dofs(&vec![50.0; n], &vec![2.0; n], &vec![100.0; n]))
+            .unwrap();
+        s.enable_loco(spec.clone(), w, 11).unwrap();
+    });
+    check("cuda", &mut sim, &model, &spec, &task, 16);
 }
 
 #[test]
