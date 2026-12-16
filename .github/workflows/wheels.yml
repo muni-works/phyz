@@ -1,0 +1,64 @@
+name: wheels
+
+# Builds the `phyz` Python wheels (crates/phyz-py) and uploads them as
+# workflow artifacts. It never publishes: PyPI upload is a manual step, see
+# crates/phyz-py/RELEASING.md.
+#
+# One abi3 wheel per platform covers CPython >= 3.9.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/phyz-py/**"
+      - ".github/workflows/wheels.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-14, target: aarch64-apple-darwin, manylinux: "" }
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2_28" }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/phyz-py
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --out dist
+      - name: Build sdist
+        if: matrix.name == 'linux-x86_64'
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/phyz-py
+          command: sdist
+          args: --out dist
+      # Install the wheel on a different Python minor than it was built with
+      # (abi3 check) and run the binding tests against it.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Test wheel
+        shell: bash
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install --upgrade pip
+          /tmp/venv/bin/pip install crates/phyz-py/dist/*.whl pytest gymnasium
+          cd crates/phyz-py && /tmp/venv/bin/python -m pytest -q tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: crates/phyz-py/dist/*
