@@ -34,7 +34,7 @@ fn light_joint_hitting_its_limit_stays_bounded_only_when_implicit() {
     let explicit = run(phyz_model::LimitIntegration::Explicit);
     let implicit = run(phyz_model::LimitIntegration::Implicit);
     assert!(
-        !(explicit < 1e3),
+        explicit.is_nan() || explicit >= 1e3,
         "explicit limit did not blow up: peak {explicit}"
     );
     assert!(

@@ -166,6 +166,8 @@ struct EqualityElement {
     tendon1: String,
     tendon2: String,
     anchor: Vec3,
+    #[allow(dead_code)]
+    // weld relpose: parsed, not yet honoured (anchors come from the default pose)
     relpose: Option<Vec<f64>>,
     polycoef: Vec<f64>,
     timeconst: f64,
@@ -325,8 +327,8 @@ impl MjcfLoader {
                         let quat =
                             Quat::new(qp[qi], qp[qi + 1], qp[qi + 2], qp[qi + 3]).normalize();
                         let w = phyz_math::quat_log(&quat).as_array();
-                        for k in 0..3 {
-                            state.q[qo + k] = w[k];
+                        for (k, wk) in w.iter().enumerate() {
+                            state.q[qo + k] = *wk;
                         }
                     }
                     if let Some(qv) = key.qvel.as_ref().filter(|qv| qv.len() >= vi + 3) {
@@ -1095,7 +1097,7 @@ impl MjcfLoader {
                     origin: SpatialTransform::new(geom.rot.transpose(), geom.pos),
                     geometry,
                 };
-                if geom.collides || self.pair_geoms.iter().any(|n| *n == geom.name) {
+                if geom.collides || self.pair_geoms.contains(&geom.name) {
                     b.collisions.push(instance);
                 } else {
                     b.visuals.push(instance);
@@ -1774,7 +1776,13 @@ mod tests {
         let (x, _) = phyz_rigid::forward_kinematics(&model, &s);
         let q = |w, a, b, c| Quat::new(w, a, b, c).normalize().to_matrix();
         let rf = q(0.9238795, 0.3826834, 0.0, 0.0);
-        let expect_b = rf * q(0.7071068, 0.0, 0.0, 0.7071068) * q(0.9238795, 0.0, 0.3826834, 0.0);
+        let expect_b =
+            rf * q(
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ) * q(0.9238795, 0.0, 0.3826834, 0.0);
         let close = |a: Mat3, b: Mat3| {
             (0..3).all(|i| (0..3).all(|j| (a.get(i, j) - b.get(i, j)).abs() < 1e-6))
         };
