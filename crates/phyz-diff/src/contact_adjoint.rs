@@ -168,9 +168,17 @@ fn pull_mode() -> bool {
 }
 
 /// Differentiate the smooth blocks (FK, ABA, assembly, `Φ`) by **reverse-mode
-/// AD** instead of per-lane central differences. Off by default
-/// (`PHYZ_SMOOTH_ADJOINT=1` turns it on); unset, every code path below is
-/// byte-identical to the lane machinery that shipped before it existed.
+/// AD** instead of per-lane central differences. **On by default**;
+/// `PHYZ_SMOOTH_ADJOINT=0` (or `false`) goes back to the lane machinery.
+///
+/// It became the default once the last two gates that told the paths apart
+/// were run down: a Gauss-Jordan row skip in `model_generic` keyed on a zero
+/// *primal* dropped the derivative of any inertia parameter sitting at
+/// exactly 0 (a centred COM's `z`), and `incline_and_tipping` seated its box
+/// one rounding error out of contact, so its FD straddled `depth.max(0)`.
+/// On kosm's free box it is 8.5x the lanes' speed (169.6 → 19.9 µs per
+/// backward step) and 6.7x through contact (265.8 → 39.7), and it matches
+/// FD to rounding where the lanes stop at ~1e-8.
 ///
 /// What it changes: in the lane machinery, every one of the
 /// `nq + 2·nv + 10·n_bodies + 1` input lanes pays two full evaluations of
@@ -187,7 +195,9 @@ fn pull_mode() -> bool {
 /// dropped in here.
 fn smooth_adjoint_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PHYZ_SMOOTH_ADJOINT").is_ok_and(|v| v == "1" || v == "true"))
+    *ON.get_or_init(|| {
+        !std::env::var("PHYZ_SMOOTH_ADJOINT").is_ok_and(|v| v == "0" || v == "false")
+    })
 }
 
 /// [`FD_EPS_DEFAULT`], overridable by `PHYZ_ADJOINT_FD_EPS`.

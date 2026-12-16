@@ -355,10 +355,10 @@ fn invert_small<T: Scalar>(a: &mut [T], n: usize) -> Option<Vec<T>> {
             if r == col {
                 continue;
             }
+            // No skip when the factor's value is 0: under `Rev`/`Dual` a zero
+            // primal can carry a nonzero derivative (an inertia parameter at
+            // exactly 0, e.g. a centred COM), and skipping the row drops it.
             let factor = a[r * n + col];
-            if factor.to_f64() == 0.0 {
-                continue;
-            }
             for k in 0..n {
                 let t1 = factor * a[col * n + k];
                 a[r * n + k] -= t1;
@@ -768,10 +768,10 @@ pub(crate) fn invert_sym_gen<T: Scalar>(m: &[T], n: usize) -> Vec<T> {
             if r == col {
                 continue;
             }
+            // No skip when the factor's value is 0: under `Rev`/`Dual` a zero
+            // primal can carry a nonzero derivative (an inertia parameter at
+            // exactly 0, e.g. a centred COM), and skipping the row drops it.
             let factor = a[r * n + col];
-            if factor.to_f64() == 0.0 {
-                continue;
-            }
             for k in 0..n {
                 let t1 = factor * a[col * n + k];
                 a[r * n + k] -= t1;
