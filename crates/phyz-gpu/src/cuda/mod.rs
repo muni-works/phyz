@@ -46,7 +46,6 @@ use crate::policy_pipeline::{
 };
 use phyz_model::{Heightfield, Model, State};
 
-#[cfg(feature = "cuda-host")]
 pub mod census;
 pub mod convex;
 pub mod host;
@@ -58,7 +57,6 @@ pub mod train_host;
 #[cfg(feature = "cuda")]
 pub mod train_nvrtc;
 
-#[cfg(feature = "cuda-host")]
 pub use census::LaunchCensus;
 pub use host::HostBackend;
 #[cfg(feature = "cuda")]
