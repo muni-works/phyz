@@ -108,11 +108,21 @@ pub struct SpatialAverageProjector {
 
 impl SpatialAverageProjector {
     pub fn new(fine_size: usize, coarse_size: usize) -> Self {
+        assert!(coarse_size > 0, "Coarse grid must be non-empty");
         assert!(fine_size >= coarse_size, "Fine grid must be larger");
         Self {
             fine_size,
             coarse_size,
         }
+    }
+
+    #[inline]
+    fn bin_range(&self, i: usize) -> (usize, usize) {
+        let base = self.fine_size / self.coarse_size;
+        let rem = self.fine_size % self.coarse_size;
+        let start = i * base + i.min(rem);
+        let end = (i + 1) * base + (i + 1).min(rem);
+        (start, end)
     }
 }
 
@@ -121,23 +131,20 @@ impl CoarseProjector for SpatialAverageProjector {
     type CoarseState = Vec<f64>;
 
     fn lift(&self, coarse: &Self::CoarseState) -> Self::FineState {
-        // Piecewise constant interpolation
-        let ratio = self.fine_size / self.coarse_size;
-        (0..self.fine_size)
-            .map(|i| {
-                let coarse_idx = (i / ratio).min(self.coarse_size - 1);
-                coarse[coarse_idx]
-            })
-            .collect()
+        // Piecewise constant interpolation matching `restrict` bin boundaries.
+        let mut fine = Vec::with_capacity(self.fine_size);
+        for (i, &val) in coarse.iter().enumerate().take(self.coarse_size) {
+            let (start, end) = self.bin_range(i);
+            fine.resize(fine.len() + (end - start), val);
+        }
+        fine
     }
 
     fn restrict(&self, fine: &Self::FineState) -> Self::CoarseState {
-        // Block averaging
-        let ratio = self.fine_size / self.coarse_size;
+        // Block averaging across a full partition of `0..fine_size`.
         (0..self.coarse_size)
             .map(|i| {
-                let start = i * ratio;
-                let end = ((i + 1) * ratio).min(self.fine_size);
+                let (start, end) = self.bin_range(i);
                 let sum: f64 = fine[start..end].iter().sum();
                 sum / (end - start) as f64
             })
@@ -240,6 +247,33 @@ mod tests {
         let coarse_back = projector.restrict(&fine);
         assert_eq!(coarse_back.len(), 10);
         assert!(coarse_back.iter().all(|&x| (x - 1.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn test_spatial_averaging_non_divisible_sizes() {
+        for (fine_size, coarse_size) in [(10, 3), (7, 4), (5, 5)] {
+            let projector = SpatialAverageProjector::new(fine_size, coarse_size);
+            let coarse: Vec<f64> = (1..=coarse_size).map(|i| i as f64).collect();
+            let fine = projector.lift(&coarse);
+            assert_eq!(fine.len(), fine_size);
+            let coarse_back = projector.restrict(&fine);
+            assert_eq!(coarse_back, coarse);
+
+            let mut spiked = vec![0.0; fine_size];
+            spiked[fine_size - 1] = 4.0;
+            let restricted = projector.restrict(&spiked);
+            assert!(
+                restricted[coarse_size - 1] > 0.0,
+                "trailing fine cell must not be dropped for ({fine_size}, {coarse_size}), got {restricted:?}"
+            );
+            let mass: f64 = (0..coarse_size)
+                .map(|i| {
+                    let (start, end) = projector.bin_range(i);
+                    restricted[i] * (end - start) as f64
+                })
+                .sum();
+            assert!((mass - 4.0).abs() < 1e-12, "mass drift: {mass}");
+        }
     }
 
     #[test]
